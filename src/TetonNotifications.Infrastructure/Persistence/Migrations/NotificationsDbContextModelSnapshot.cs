@@ -77,7 +77,7 @@ namespace TetonNotifications.Infrastructure.Persistence.Migrations
 
                     b.ToTable("delivery_attempts", null, t =>
                         {
-                            t.HasCheckConstraint("ck_delivery_attempts_outcome", "outcome IN ('inprogress', 'accepted', 'confirmedbycallback', 'tokenexpired', 'ratelimited', 'transientfailure', 'ambiguoustimeout', 'permanentrejection', 'leaseexpired')");
+                            t.HasCheckConstraint("ck_delivery_attempts_outcome", "outcome IN ('inprogress', 'accepted', 'confirmedbycallback', 'tokenexpired', 'ratelimited', 'transientfailure', 'ambiguoustimeout', 'permanentrejection', 'leaseexpired', 'cancelledbytokenexpiry')");
                         });
                 });
 

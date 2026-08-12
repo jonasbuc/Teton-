@@ -284,8 +284,117 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TokenExpiry_ClosesOtherInflightAttemptAndRejectsItsLateResult()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_a", "shared_token", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_expiry_a", "user_a", NotificationPriority.Normal),
+            CancellationToken.None);
+
+        var now = DateTimeOffset.UtcNow;
+        await using (var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None))
+        {
+            context.NotificationEvents.Add(new NotificationEvent
+            {
+                EventId = "evt_expiry_b",
+                RecipientUserId = "user_b",
+                RecipientSequence = 1,
+                Title = "Test title",
+                Body = "Test body",
+                Priority = NotificationPriority.Normal,
+                OccurredAt = now,
+                AcceptedAt = now,
+                PayloadHash = new string('b', 64),
+                Status = NotificationEventStatus.Pending,
+                Deliveries =
+                [
+                    new NotificationDelivery
+                    {
+                        DeliveryId = Guid.NewGuid(),
+                        EventId = "evt_expiry_b",
+                        DeviceToken = "shared_token",
+                        PlatformSnapshot = DevicePlatform.Ios,
+                        DeviceRegistrationVersion = 1,
+                        Status = DeliveryStatus.Pending,
+                        NextAttemptAt = now,
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    }
+                ]
+            });
+            await context.SaveChangesAsync(CancellationToken.None);
+        }
+
+        var claimed = await fixture.Deliveries.ClaimAsync(
+            ClaimMode.NormalOnly,
+            10,
+            "worker:bulk-expiry",
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None);
+        var first = Assert.Single(claimed, x => x.EventId == "evt_expiry_a");
+        var second = Assert.Single(claimed, x => x.EventId == "evt_expiry_b");
+
+        await fixture.Deliveries.PersistResultAsync(
+            first,
+            GatewayFailure(GatewayOutcome.TokenExpired, 410),
+            null,
+            CancellationToken.None);
+
+        await using (var verification = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None))
+        {
+            Assert.False((await verification.Devices.SingleAsync(CancellationToken.None)).IsActive);
+            Assert.All(
+                await verification.Deliveries.ToListAsync(CancellationToken.None),
+                delivery => Assert.Equal(DeliveryStatus.Expired, delivery.Status));
+            Assert.Equal(
+                AttemptOutcome.TokenExpired,
+                (await verification.DeliveryAttempts.SingleAsync(
+                    x => x.AttemptId == first.AttemptId,
+                    CancellationToken.None)).Outcome);
+            Assert.Equal(
+                AttemptOutcome.CancelledByTokenExpiry,
+                (await verification.DeliveryAttempts.SingleAsync(
+                    x => x.AttemptId == second.AttemptId,
+                    CancellationToken.None)).Outcome);
+        }
+
+        await fixture.Deliveries.PersistResultAsync(second, Accepted(), null, CancellationToken.None);
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_a", "shared_token", DevicePlatform.Android),
+            CancellationToken.None);
+        await fixture.Deliveries.PersistResultAsync(
+            second,
+            GatewayFailure(GatewayOutcome.TokenExpired, 410),
+            null,
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_expiry_new_version", "user_a", NotificationPriority.Normal),
+            CancellationToken.None);
+
+        await using var final = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        var device = await final.Devices.SingleAsync(CancellationToken.None);
+        Assert.True(device.IsActive);
+        Assert.Equal(2, device.RegistrationVersion);
+        Assert.Equal(
+            DeliveryStatus.Expired,
+            (await final.Deliveries.SingleAsync(
+                x => x.DeliveryId == second.DeliveryId,
+                CancellationToken.None)).Status);
+        Assert.Equal(
+            2,
+            (await final.Deliveries.SingleAsync(
+                x => x.EventId == "evt_expiry_new_version",
+                CancellationToken.None)).DeviceRegistrationVersion);
+    }
+
+    [Fact]
     public async Task TransientFailure_RemainsDurableUntilRetryIsDue()
     {
+        var metricsBefore = await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None);
+        var firstAttemptTimingsBefore = MetricValue(metricsBefore, "acceptance_to_first_attempt_seconds_count");
+        var retryTimingsBefore = MetricValue(metricsBefore, "retry_wait_seconds_count");
         await fixture.Notifications.RegisterDeviceAsync(
             new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
             CancellationToken.None);
@@ -320,6 +429,11 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         var second = Assert.Single(await fixture.Deliveries.ClaimAsync(
             ClaimMode.NormalOnly, 1, "worker:retry", TimeSpan.FromSeconds(15), CancellationToken.None));
         Assert.Equal(2, second.AttemptNumber);
+        var metricsAfter = await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None);
+        Assert.Equal(
+            firstAttemptTimingsBefore + 1,
+            MetricValue(metricsAfter, "acceptance_to_first_attempt_seconds_count"));
+        Assert.Equal(retryTimingsBefore + 1, MetricValue(metricsAfter, "retry_wait_seconds_count"));
     }
 
     [Fact]
@@ -380,7 +494,7 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExpiredLease_IsReclaimedAndAudited()
+    public async Task GatewayResultLostBeforePersistence_ExpiredLeaseIsReclaimedAndAudited()
     {
         await fixture.Notifications.RegisterDeviceAsync(
             new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
@@ -411,6 +525,53 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DispatcherCancellationDuringGatewayCall_LeavesLeaseRecoverable()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_shutdown_http", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var gateway = new BlockingGateway();
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        await gateway.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispatcher.StopAsync(CancellationToken.None);
+
+        Guid firstAttemptId;
+        Guid deliveryId;
+        await using (var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None))
+        {
+            var delivery = await context.Deliveries.SingleAsync(CancellationToken.None);
+            Assert.Equal(DeliveryStatus.Pending, delivery.Status);
+            Assert.NotNull(delivery.LeaseOwner);
+            deliveryId = delivery.DeliveryId;
+            var attempt = await context.DeliveryAttempts.SingleAsync(CancellationToken.None);
+            Assert.Equal(AttemptOutcome.InProgress, attempt.Outcome);
+            firstAttemptId = attempt.AttemptId;
+            delivery.LeasedUntil = DateTimeOffset.UtcNow.AddSeconds(-1);
+            await context.SaveChangesAsync(CancellationToken.None);
+        }
+
+        var recovered = Assert.Single(await fixture.Deliveries.ClaimAsync(
+            ClaimMode.NormalOnly,
+            1,
+            "worker:after-shutdown",
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None));
+        Assert.Equal(deliveryId, recovered.DeliveryId);
+        Assert.Equal(2, recovered.AttemptNumber);
+        await using var verification = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        Assert.Equal(
+            AttemptOutcome.LeaseExpired,
+            (await verification.DeliveryAttempts.SingleAsync(
+                x => x.AttemptId == firstAttemptId,
+                CancellationToken.None)).Outcome);
+    }
+
+    [Fact]
     public async Task Callback_IsIdempotentAndNeverRegressesConfirmation()
     {
         await fixture.Notifications.RegisterDeviceAsync(
@@ -430,6 +591,78 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         var diagnostics = await fixture.Notifications.GetEventAsync(
             "evt_callback", CancellationToken.None);
         Assert.Equal(DeliveryStatus.Confirmed, Assert.Single(diagnostics!.Devices).Status);
+    }
+
+    [Fact]
+    public async Task CallbackAfterGatewayAcceptance_RecordsCallbackLagOnce()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_callback_lag", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var work = Assert.Single(await fixture.Deliveries.ClaimAsync(
+            ClaimMode.NormalOnly,
+            1,
+            "worker:callback-lag",
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None));
+        await fixture.Deliveries.PersistResultAsync(work, Accepted(), null, CancellationToken.None);
+        var before = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "gateway_acceptance_to_callback_seconds_count");
+        var callback = new PushCallbackCommand("evt_callback_lag", "token_1", DateTimeOffset.UtcNow);
+
+        Assert.Equal(CallbackResult.Confirmed, await fixture.Notifications.ConfirmAsync(
+            callback, CancellationToken.None));
+        Assert.Equal(CallbackResult.Confirmed, await fixture.Notifications.ConfirmAsync(
+            callback, CancellationToken.None));
+
+        var after = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "gateway_acceptance_to_callback_seconds_count");
+        Assert.Equal(before + 1, after);
+    }
+
+    [Fact]
+    public async Task CallbackWinningGatewayResponse_StillRecordsTheExternalAttempt()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_callback_race", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var gatewayAttemptsBefore = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "gateway_request_duration_seconds_count");
+        var acceptedBefore = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "deliveries_accepted_total");
+        using var dispatcher = CreateDispatcher(new CallbackWinningGateway(fixture.Notifications));
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitForDeliveryStatusAsync("evt_callback_race", DeliveryStatus.Confirmed);
+            await WaitUntilAsync(async () => MetricValue(
+                await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+                "gateway_request_duration_seconds_count") == gatewayAttemptsBefore + 1,
+                TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+
+        var metrics = await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None);
+        Assert.Equal(gatewayAttemptsBefore + 1, MetricValue(metrics, "gateway_request_duration_seconds_count"));
+        Assert.Equal(acceptedBefore, MetricValue(metrics, "deliveries_accepted_total"));
+        await using var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        Assert.Equal(
+            AttemptOutcome.ConfirmedByCallback,
+            (await context.DeliveryAttempts.SingleAsync(CancellationToken.None)).Outcome);
     }
 
     private static NotifyCommand Notification(
@@ -486,6 +719,7 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
             RequestTimeoutMs = 1_000
         }),
         TimeProvider.System,
+        fixture.Metrics,
         NullLogger<DeliveryDispatcher>.Instance);
 
     private async Task WaitForDeliveryStatusAsync(string eventId, DeliveryStatus expected)
@@ -576,6 +810,29 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
 
                 return Task.FromResult(result);
             }
+        }
+    }
+
+    private sealed class CallbackWinningGateway(INotificationService notifications) : IPushGateway
+    {
+        public async Task<GatewayResult> SendAsync(PushMessage message, CancellationToken cancellationToken)
+        {
+            await notifications.ConfirmAsync(
+                new PushCallbackCommand(message.EventId, message.DeviceToken, DateTimeOffset.UtcNow),
+                cancellationToken);
+            return Accepted();
+        }
+    }
+
+    private sealed class BlockingGateway : IPushGateway
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<GatewayResult> SendAsync(PushMessage message, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return Accepted();
         }
     }
 }

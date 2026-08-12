@@ -84,12 +84,16 @@ python3 scripts/register-test-devices.py --users 500 --devices-per-user 2
 make adversarial SERVICE_URL=http://localhost:9090
 
 python3 scripts/crash-recovery-test.py
+
+# Reproducible 10,000-event developer audit; this resets the Compose database.
+FAIL_5XX_RATE=0.05 DROP_RATE=0.01 TOKEN_EXPIRY_RATE=0.02 \
+  LATENCY_MAX_MS=4000 CALLBACK_DELAY_MS=200 \
+  python3 scripts/load-audit.py --events 10000 --users 500 --rps 300 \
+  --duplicate-every 20 --workers 256 --eventual-timeout 300 --reset-database
 ```
 
 Re-register test devices before each scenario because gateway `410` responses intentionally deactivate tokens.
 An explicit registration is authoritative: it reactivates an invalidated token, updates its owner/platform, and advances its registration version. Repeating an identical active registration is a database no-op.
-
-The public evaluator samples gateway attempts only five seconds after submission. Durable retries continue after that scorecard; inspect `GET /events/{eventId}` or the `deliveries_pending` metric to distinguish delayed work from loss.
 
 ## Observability
 
@@ -97,6 +101,10 @@ The public evaluator samples gateway attempts only five seconds after submission
 - `GET /health/live` — process liveness
 - `GET /health/ready` — PostgreSQL and migration readiness
 - `GET /metrics` — Prometheus text metrics
+
+Queue and gateway timing metrics separate acceptance-to-first-attempt, claim-to-gateway-start,
+retry waiting, gateway request duration, gateway acceptance, and confirmation latency. They do
+not use event, user, or device-token labels.
 
 The worker lease is validated at startup to be at least five seconds longer than the configured gateway timeout, preventing a row from becoming reclaimable while its original HTTP request is still active.
 

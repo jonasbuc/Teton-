@@ -30,23 +30,34 @@ public sealed class DeliveryStore(
         await using var command = connection.CreateCommand();
         command.Transaction = (NpgsqlTransaction)transaction.GetDbTransaction();
         command.CommandText = """
-            WITH candidates AS (
-                SELECT d.delivery_id
+            WITH recipient_heads AS MATERIALIZED (
+                SELECT recipient_user_id,
+                       min(recipient_sequence) AS recipient_sequence
+                FROM notification_events
+                WHERE status = 'pending'
+                GROUP BY recipient_user_id
+            ),
+            candidates AS (
+                SELECT d.delivery_id,
+                       d.updated_at AS previous_updated_at,
+                       e.event_id,
+                       e.recipient_user_id,
+                       e.recipient_sequence,
+                       e.accepted_at,
+                       e.title,
+                       e.body,
+                       e.priority
                 FROM deliveries d
                 JOIN notification_events e ON e.event_id = d.event_id
+                JOIN recipient_heads head
+                  ON head.recipient_user_id = e.recipient_user_id
+                 AND head.recipient_sequence = e.recipient_sequence
                 WHERE d.status = 'pending'
                   AND d.next_attempt_at <= now()
                   AND (d.leased_until IS NULL OR d.leased_until <= now())
                   AND e.priority = @priority
-                  -- Recipient ordering is database-authoritative: every earlier delivery must be terminal.
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM notification_events earlier
-                      JOIN deliveries earlier_delivery ON earlier_delivery.event_id = earlier.event_id
-                      WHERE earlier.recipient_user_id = e.recipient_user_id
-                        AND earlier.recipient_sequence < e.recipient_sequence
-                        AND earlier_delivery.status = 'pending'
-                  )
+                  -- The transactionally maintained event status makes the lowest pending
+                  -- recipient sequence the only event eligible for either priority lane.
                 ORDER BY e.accepted_at, e.recipient_sequence, d.created_at
                 FOR UPDATE OF d SKIP LOCKED
                 LIMIT @count
@@ -58,19 +69,20 @@ public sealed class DeliveryStore(
                 first_attempt_at = COALESCE(d.first_attempt_at, now()),
                 last_attempt_at = now(),
                 updated_at = now()
-            FROM candidates c, notification_events e
+            FROM candidates c
             WHERE d.delivery_id = c.delivery_id
-              AND e.event_id = d.event_id
             RETURNING d.delivery_id,
                       d.attempt_count,
                       d.event_id,
-                      e.recipient_user_id,
-                      e.recipient_sequence,
+                      c.recipient_user_id,
+                      c.recipient_sequence,
                       d.device_token,
                       d.platform_snapshot,
-                      e.title,
-                      e.body,
-                      e.priority;
+                      c.title,
+                      c.body,
+                      c.priority,
+                      c.accepted_at,
+                      c.previous_updated_at;
             """;
         command.Parameters.AddWithValue("priority", mode == ClaimMode.HighOnly ? "high" : "normal");
         command.Parameters.AddWithValue("count", count);
@@ -78,6 +90,7 @@ public sealed class DeliveryStore(
         command.Parameters.AddWithValue("lease_duration", leaseDuration);
 
         var claimed = new List<DeliveryWorkItem>(count);
+        var claimedAt = timeProvider.GetUtcNow();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
@@ -94,7 +107,10 @@ public sealed class DeliveryStore(
                     reader.GetString(7),
                     reader.GetString(8),
                     Enum.Parse<NotificationPriority>(reader.GetString(9), ignoreCase: true),
-                    leaseOwner));
+                    leaseOwner,
+                    reader.GetFieldValue<DateTimeOffset>(10),
+                    claimedAt,
+                    reader.GetInt32(1) > 1 ? reader.GetFieldValue<DateTimeOffset>(11) : null));
             }
         }
 
@@ -127,7 +143,7 @@ public sealed class DeliveryStore(
             metrics.LeasesRecovered(recoveredAttempts);
         }
 
-        metrics.DeliveriesClaimed(claimed.Count);
+        metrics.DeliveriesClaimed(claimed);
         return claimed;
     }
 
@@ -181,6 +197,7 @@ public sealed class DeliveryStore(
                 expiredAttemptCounts = await ExpireTokenVersionAsync(
                     context,
                     delivery,
+                    workItem.AttemptId,
                     result,
                     now,
                     cancellationToken);
@@ -223,13 +240,12 @@ public sealed class DeliveryStore(
                 metrics.DeliveryRetried(result.Outcome);
                 break;
         }
-
-        metrics.GatewayAttempt(result);
     }
 
     private static async Task<IReadOnlyCollection<int>> ExpireTokenVersionAsync(
         NotificationsDbContext context,
         NotificationDelivery current,
+        Guid currentAttemptId,
         GatewayResult result,
         DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -279,7 +295,7 @@ public sealed class DeliveryStore(
             WHERE device_token = @device_token
               AND device_registration_version = @registration_version
               AND status = 'pending'
-            RETURNING attempt_count;
+            RETURNING delivery_id, attempt_count;
             """;
         expire.Parameters.Add("gateway_status", NpgsqlDbType.Integer).Value =
             (object?)result.HttpStatus ?? DBNull.Value;
@@ -290,13 +306,26 @@ public sealed class DeliveryStore(
         expire.Parameters.AddWithValue("updated_at", now);
         expire.Parameters.AddWithValue("device_token", current.DeviceToken);
         expire.Parameters.AddWithValue("registration_version", current.DeviceRegistrationVersion);
-        var expiredAttemptCounts = new List<int>();
+        var expiredDeliveries = new List<ExpiredDelivery>();
         await using (var reader = await expire.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
-                expiredAttemptCounts.Add(reader.GetInt32(0));
+                expiredDeliveries.Add(new ExpiredDelivery(reader.GetGuid(0), reader.GetInt32(1)));
             }
+        }
+
+        var expiredDeliveryIds = expiredDeliveries.Select(x => x.DeliveryId).ToArray();
+        if (expiredDeliveryIds.Length > 0)
+        {
+            await context.DeliveryAttempts
+                .Where(x => expiredDeliveryIds.Contains(x.DeliveryId) &&
+                            x.AttemptId != currentAttemptId &&
+                            x.Outcome == AttemptOutcome.InProgress)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.Outcome, AttemptOutcome.CancelledByTokenExpiry)
+                    .SetProperty(x => x.CompletedAt, now)
+                    .SetProperty(x => x.ErrorCategory, "cancelled_by_token_expiry"), cancellationToken);
         }
 
         current.Status = DeliveryStatus.Expired;
@@ -309,7 +338,7 @@ public sealed class DeliveryStore(
             await NotificationService.CompleteEventIfTerminalAsync(context, notification, now, cancellationToken);
         }
 
-        return expiredAttemptCounts;
+        return expiredDeliveries.Select(x => x.AttemptCount).ToArray();
     }
 
     private static void ReleaseLease(NotificationDelivery delivery)
@@ -331,4 +360,6 @@ public sealed class DeliveryStore(
 
     private static string? Sanitize(string? message) =>
         string.IsNullOrWhiteSpace(message) ? null : message[..Math.Min(message.Length, 512)];
+
+    private sealed record ExpiredDelivery(Guid DeliveryId, int AttemptCount);
 }

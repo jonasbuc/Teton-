@@ -215,6 +215,7 @@ public sealed class NotificationService(
         await transaction.CommitAsync(cancellationToken);
         metrics.DeliveryConfirmed(
             command.DeliveredAt.ToUniversalTime() - notification.AcceptedAt,
+            delivery.AcceptedByGatewayAt is { } acceptedAt ? now - acceptedAt : null,
             delivery.AttemptCount,
             becameTerminal: previousStatus == DeliveryStatus.Pending);
         return CallbackResult.Confirmed;

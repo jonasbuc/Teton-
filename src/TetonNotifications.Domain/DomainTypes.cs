@@ -40,7 +40,8 @@ public enum AttemptOutcome
     TransientFailure,
     AmbiguousTimeout,
     PermanentRejection,
-    LeaseExpired
+    LeaseExpired,
+    CancelledByTokenExpiry
 }
 
 public static class DeliveryState

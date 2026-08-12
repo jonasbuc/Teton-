@@ -26,6 +26,11 @@ public sealed class NotificationMetrics : IDisposable
     private readonly Counter<long> _recovered;
     private readonly Counter<long> _gatewayAttempts;
     private readonly Histogram<double> _gatewayDuration;
+    private readonly Histogram<double> _acceptanceToFirstAttempt;
+    private readonly Histogram<double> _claimToGatewayStart;
+    private readonly Histogram<double> _retryWait;
+    private readonly Histogram<double> _acceptanceToGatewayAcceptance;
+    private readonly Histogram<double> _gatewayAcceptanceToCallback;
     private readonly Histogram<double> _endToEndDuration;
     private readonly Histogram<long> _deliveryAttempts;
     private readonly ConcurrentDictionary<GatewayOutcome, long> _outcomes = new();
@@ -41,6 +46,16 @@ public sealed class NotificationMetrics : IDisposable
     private long _recoveredValue;
     private long _gatewayAttemptValue;
     private long _gatewayDurationTicks;
+    private long _acceptanceToFirstAttemptCount;
+    private long _acceptanceToFirstAttemptTicks;
+    private long _claimToGatewayStartCount;
+    private long _claimToGatewayStartTicks;
+    private long _retryWaitCount;
+    private long _retryWaitTicks;
+    private long _acceptanceToGatewayAcceptanceCount;
+    private long _acceptanceToGatewayAcceptanceTicks;
+    private long _gatewayAcceptanceToCallbackCount;
+    private long _gatewayAcceptanceToCallbackTicks;
     private long _endToEndCount;
     private long _endToEndDurationTicks;
     private long _deliveryAttemptCount;
@@ -62,6 +77,15 @@ public sealed class NotificationMetrics : IDisposable
         _recovered = _meter.CreateCounter<long>("expired_leases_recovered_total");
         _gatewayAttempts = _meter.CreateCounter<long>("gateway_attempts_total");
         _gatewayDuration = _meter.CreateHistogram<double>("gateway_request_duration_seconds", "s");
+        _acceptanceToFirstAttempt = _meter.CreateHistogram<double>("acceptance_to_first_attempt_seconds", "s");
+        _claimToGatewayStart = _meter.CreateHistogram<double>("claim_to_gateway_start_seconds", "s");
+        _retryWait = _meter.CreateHistogram<double>("retry_wait_seconds", "s");
+        _acceptanceToGatewayAcceptance = _meter.CreateHistogram<double>(
+            "acceptance_to_gateway_acceptance_seconds",
+            "s");
+        _gatewayAcceptanceToCallback = _meter.CreateHistogram<double>(
+            "gateway_acceptance_to_callback_seconds",
+            "s");
         _endToEndDuration = _meter.CreateHistogram<double>("delivery_end_to_end_seconds", "s");
         _deliveryAttempts = _meter.CreateHistogram<long>("delivery_attempts", "attempts");
     }
@@ -75,11 +99,37 @@ public sealed class NotificationMetrics : IDisposable
     public void NotificationDeduplicated() => Increment(ref _deduplicatedValue, _deduplicated);
     public void NotificationConflicted() => Increment(ref _conflictedValue, _conflicted);
 
-    public void DeliveriesClaimed(int count)
+    public void DeliveriesClaimed(IReadOnlyCollection<DeliveryWorkItem> deliveries)
     {
-        Interlocked.Add(ref _claimedValue, count);
-        _claimed.Add(count);
+        Interlocked.Add(ref _claimedValue, deliveries.Count);
+        _claimed.Add(deliveries.Count);
+        foreach (var delivery in deliveries)
+        {
+            if (delivery.AttemptNumber == 1)
+            {
+                RecordDuration(
+                    delivery.ClaimedAt - delivery.AcceptedAt,
+                    ref _acceptanceToFirstAttemptCount,
+                    ref _acceptanceToFirstAttemptTicks,
+                    _acceptanceToFirstAttempt);
+            }
+            else if (delivery.RetryScheduledAt is { } retryScheduledAt)
+            {
+                RecordDuration(
+                    delivery.ClaimedAt - retryScheduledAt,
+                    ref _retryWaitCount,
+                    ref _retryWaitTicks,
+                    _retryWait);
+            }
+        }
     }
+
+    public void GatewayStarted(DeliveryWorkItem delivery, DateTimeOffset startedAt) =>
+        RecordDuration(
+            startedAt - delivery.ClaimedAt,
+            ref _claimToGatewayStartCount,
+            ref _claimToGatewayStartTicks,
+            _claimToGatewayStart);
 
     public void DeliveryAccepted(int attemptCount)
     {
@@ -87,13 +137,26 @@ public sealed class NotificationMetrics : IDisposable
         DeliveryBecameTerminal(attemptCount);
     }
 
-    public void DeliveryConfirmed(TimeSpan endToEnd, int attemptCount, bool becameTerminal)
+    public void DeliveryConfirmed(
+        TimeSpan endToEnd,
+        TimeSpan? gatewayAcceptanceToCallback,
+        int attemptCount,
+        bool becameTerminal)
     {
         Increment(ref _confirmedValue, _confirmed);
         var nonNegativeDuration = endToEnd < TimeSpan.Zero ? TimeSpan.Zero : endToEnd;
         Interlocked.Increment(ref _endToEndCount);
         Interlocked.Add(ref _endToEndDurationTicks, nonNegativeDuration.Ticks);
         _endToEndDuration.Record(nonNegativeDuration.TotalSeconds);
+        if (gatewayAcceptanceToCallback is { } callbackDuration)
+        {
+            RecordDuration(
+                callbackDuration,
+                ref _gatewayAcceptanceToCallbackCount,
+                ref _gatewayAcceptanceToCallbackTicks,
+                _gatewayAcceptanceToCallback);
+        }
+
         if (becameTerminal)
         {
             // A callback may win the race with the HTTP response and be the first terminal transition.
@@ -133,13 +196,21 @@ public sealed class NotificationMetrics : IDisposable
         _recovered.Add(count);
     }
 
-    public void GatewayAttempt(GatewayResult result)
+    public void GatewayAttempt(DeliveryWorkItem delivery, GatewayResult result, DateTimeOffset completedAt)
     {
         Interlocked.Increment(ref _gatewayAttemptValue);
         Interlocked.Add(ref _gatewayDurationTicks, result.Duration.Ticks);
         _outcomes.AddOrUpdate(result.Outcome, 1, static (_, current) => current + 1);
         _gatewayAttempts.Add(1, new KeyValuePair<string, object?>("outcome", Lower(result.Outcome)));
         _gatewayDuration.Record(result.Duration.TotalSeconds, new KeyValuePair<string, object?>("outcome", Lower(result.Outcome)));
+        if (result.Outcome == GatewayOutcome.Accepted)
+        {
+            RecordDuration(
+                completedAt - delivery.AcceptedAt,
+                ref _acceptanceToGatewayAcceptanceCount,
+                ref _acceptanceToGatewayAcceptanceTicks,
+                _acceptanceToGatewayAcceptance);
+        }
     }
 
     public async Task<string> RenderPrometheusAsync(CancellationToken cancellationToken)
@@ -188,6 +259,27 @@ public sealed class NotificationMetrics : IDisposable
         builder.Append("gateway_request_duration_seconds_sum ")
             .Append(durationSeconds.ToString("R", CultureInfo.InvariantCulture))
             .Append('\n');
+        AppendDuration(
+            builder,
+            "acceptance_to_first_attempt_seconds",
+            ref _acceptanceToFirstAttemptCount,
+            ref _acceptanceToFirstAttemptTicks);
+        AppendDuration(
+            builder,
+            "claim_to_gateway_start_seconds",
+            ref _claimToGatewayStartCount,
+            ref _claimToGatewayStartTicks);
+        AppendDuration(builder, "retry_wait_seconds", ref _retryWaitCount, ref _retryWaitTicks);
+        AppendDuration(
+            builder,
+            "acceptance_to_gateway_acceptance_seconds",
+            ref _acceptanceToGatewayAcceptanceCount,
+            ref _acceptanceToGatewayAcceptanceTicks);
+        AppendDuration(
+            builder,
+            "gateway_acceptance_to_callback_seconds",
+            ref _gatewayAcceptanceToCallbackCount,
+            ref _gatewayAcceptanceToCallbackTicks);
         Append(builder, "delivery_end_to_end_seconds_count", Volatile.Read(ref _endToEndCount));
         var endToEndSeconds = TimeSpan.FromTicks(Volatile.Read(ref _endToEndDurationTicks)).TotalSeconds;
         builder.Append("delivery_end_to_end_seconds_sum ")
@@ -212,6 +304,27 @@ public sealed class NotificationMetrics : IDisposable
         Interlocked.Increment(ref _deliveryAttemptCount);
         Interlocked.Add(ref _deliveryAttemptSum, nonNegativeAttempts);
         _deliveryAttempts.Record(nonNegativeAttempts);
+    }
+
+    private static void RecordDuration(
+        TimeSpan duration,
+        ref long count,
+        ref long ticks,
+        Histogram<double> histogram)
+    {
+        var nonNegativeDuration = duration < TimeSpan.Zero ? TimeSpan.Zero : duration;
+        Interlocked.Increment(ref count);
+        Interlocked.Add(ref ticks, nonNegativeDuration.Ticks);
+        histogram.Record(nonNegativeDuration.TotalSeconds);
+    }
+
+    private static void AppendDuration(StringBuilder builder, string name, ref long count, ref long ticks)
+    {
+        Append(builder, name + "_count", Volatile.Read(ref count));
+        builder.Append(name)
+            .Append("_sum ")
+            .Append(TimeSpan.FromTicks(Volatile.Read(ref ticks)).TotalSeconds.ToString("R", CultureInfo.InvariantCulture))
+            .Append('\n');
     }
 
     private static async Task<int> ReadyEventCountAsync(

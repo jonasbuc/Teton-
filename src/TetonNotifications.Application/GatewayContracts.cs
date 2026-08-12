@@ -52,7 +52,10 @@ public sealed record DeliveryWorkItem(
     string Title,
     string Body,
     NotificationPriority Priority,
-    string LeaseOwner);
+    string LeaseOwner,
+    DateTimeOffset AcceptedAt,
+    DateTimeOffset ClaimedAt,
+    DateTimeOffset? RetryScheduledAt);
 
 public interface IDeliveryStore
 {

@@ -96,7 +96,7 @@ public sealed class NotificationsDbContext(DbContextOptions<NotificationsDbConte
             entity.ToTable("delivery_attempts", table =>
                 table.HasCheckConstraint(
                     "ck_delivery_attempts_outcome",
-                    "outcome IN ('inprogress', 'accepted', 'confirmedbycallback', 'tokenexpired', 'ratelimited', 'transientfailure', 'ambiguoustimeout', 'permanentrejection', 'leaseexpired')"));
+                    "outcome IN ('inprogress', 'accepted', 'confirmedbycallback', 'tokenexpired', 'ratelimited', 'transientfailure', 'ambiguoustimeout', 'permanentrejection', 'leaseexpired', 'cancelledbytokenexpiry')"));
             entity.HasKey(x => x.AttemptId).HasName("pk_delivery_attempts");
             entity.Property(x => x.Outcome).HasConversion(attemptOutcomeConverter).HasMaxLength(32);
             entity.Property(x => x.ErrorCategory).HasMaxLength(128);

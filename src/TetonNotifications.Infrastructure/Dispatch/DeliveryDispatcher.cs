@@ -17,6 +17,7 @@ public sealed class DeliveryDispatcher : BackgroundService
     private readonly RetryOptions _retry;
     private readonly GatewayOptions _gatewayOptions;
     private readonly TimeProvider _timeProvider;
+    private readonly NotificationMetrics _metrics;
     private readonly ILogger<DeliveryDispatcher> _logger;
     private readonly Channel<DeliveryWorkItem> _high;
     private readonly Channel<DeliveryWorkItem> _normal;
@@ -31,6 +32,7 @@ public sealed class DeliveryDispatcher : BackgroundService
         IOptions<RetryOptions> retry,
         IOptions<GatewayOptions> gatewayOptions,
         TimeProvider timeProvider,
+        NotificationMetrics metrics,
         ILogger<DeliveryDispatcher> logger)
     {
         _store = store;
@@ -39,6 +41,7 @@ public sealed class DeliveryDispatcher : BackgroundService
         _retry = retry.Value;
         _gatewayOptions = gatewayOptions.Value;
         _timeProvider = timeProvider;
+        _metrics = metrics;
         _logger = logger;
 
         // Normal work receives only shared permits; reserved consumers and permits remain available to high priority.
@@ -267,7 +270,13 @@ public sealed class DeliveryDispatcher : BackgroundService
             workItem.Body,
             workItem.Priority,
             callbackUrl);
+        var gatewayStartedAt = _timeProvider.GetUtcNow();
+        _metrics.GatewayStarted(workItem, gatewayStartedAt);
         var result = await _gateway.SendAsync(message, cancellationToken);
+        var gatewayCompletedAt = _timeProvider.GetUtcNow();
+        // Gateway-call telemetry counts the external request even if a callback
+        // already won the durable state transition before this response arrived.
+        _metrics.GatewayAttempt(workItem, result, gatewayCompletedAt);
         var nextAttemptAt = CalculateNextAttempt(workItem, result);
         var retryDelayMs = nextAttemptAt is { } retryAt
             ? Math.Max(0, (retryAt - _timeProvider.GetUtcNow()).TotalMilliseconds)
@@ -276,7 +285,8 @@ public sealed class DeliveryDispatcher : BackgroundService
         activity?.SetTag("notification.gateway_outcome", result.Outcome.ToString().ToLowerInvariant());
         activity?.SetTag("notification.gateway_duration_ms", result.Duration.TotalMilliseconds);
 
-        _logger.LogInformation(
+        _logger.Log(
+            result.Outcome == GatewayOutcome.Accepted ? LogLevel.Debug : LogLevel.Information,
             "Gateway attempt completed EventId {EventId} RecipientUserId {RecipientUserId} RecipientSequence {RecipientSequence} DeliveryId {DeliveryId} TokenRef {TokenRef} Priority {Priority} Attempt {Attempt} GatewayStatus {GatewayStatus} Outcome {Outcome} RetryAt {RetryAt} RetryDelayMs {RetryDelayMs} LeaseOwner {LeaseOwner} DurationMs {DurationMs} Worker {Worker}",
             workItem.EventId,
             workItem.RecipientUserId,
