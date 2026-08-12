@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=400"]
+    environment:
+      POSTGRES_DB: teton_notifications
+      POSTGRES_USER: teton
+      POSTGRES_PASSWORD: teton
+    ports:
+      - "5433:5432"
+    volumes:
+      - notifications-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U teton -d teton_notifications"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mock-gateway:
+    image: python:3.12-alpine
+    working_dir: /challenge
+    command: ["python3", "mock_gateway/server.py"]
+    environment:
+      PORT: 9000
+      FAIL_5XX_RATE: ${FAIL_5XX_RATE:-0.05}
+      DROP_RATE: ${DROP_RATE:-0.01}
+      TOKEN_EXPIRY_RATE: ${TOKEN_EXPIRY_RATE:-0.02}
+      LATENCY_MAX_MS: ${LATENCY_MAX_MS:-4000}
+      CALLBACK_DELAY_MS: ${CALLBACK_DELAY_MS:-200}
+    ports:
+      - "9000:9000"
+    volumes:
+      - ./:/challenge:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/_health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__Notifications: Host=postgres;Port=5432;Database=teton_notifications;Username=teton;Password=teton;Maximum Pool Size=300
+      Gateway__BaseUrl: http://mock-gateway:9000
+      Gateway__CallbackBaseUrl: http://notification-service:9090
+      Gateway__RequestTimeoutMs: ${GATEWAY_TIMEOUT_MS:-5000}
+      Worker__MaxConcurrency: ${WORKER_MAX_CONCURRENCY:-256}
+      Worker__ReservedHighPriorityConcurrency: ${WORKER_HIGH_RESERVED:-32}
+      Worker__PollIntervalMs: ${WORKER_POLL_MS:-100}
+      Worker__LeaseDurationSeconds: ${WORKER_LEASE_SECONDS:-15}
+      Worker__BatchSize: ${WORKER_BATCH_SIZE:-64}
+      Retry__BaseDelayMs: ${RETRY_BASE_MS:-100}
+      Retry__MaxDelayMs: ${RETRY_MAX_MS:-10000}
+      Retry__HighPriorityDelayFactor: ${RETRY_HIGH_FACTOR:-0.5}
+    ports:
+      - "9090:9090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock-gateway:
+        condition: service_healthy
+    stop_grace_period: 12s
+    restart: unless-stopped
+
+volumes:
+  notifications-data:

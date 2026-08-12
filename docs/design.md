@@ -1,0 +1,48 @@
+# Notification service design
+
+## Invariants
+
+- One logical event exists for each `event_id`; a SHA-256 fingerprint distinguishes a duplicate from conflicting immutable data.
+- A unique database constraint permits at most one delivery for an `(event_id, device_token)` pair.
+- Recipient sequences increase through an atomic PostgreSQL upsert. Sequence gaps are harmless; reordering is not.
+- A delivery is eligible only if no lower recipient sequence has a pending delivery. This rule is evaluated from database state on every claim.
+- Active devices are snapshotted in the event-acceptance transaction. Later registration changes do not rewrite an accepted event's audience.
+- Transient gateway outcomes remain durable pending work. Process memory is never the sole record of an event, retry, outcome, or owner.
+
+## State model
+
+```text
+pending --2xx--------------------> accepted --callback--> confirmed
+   |
+   +--410------------------------> expired
+   |
+   +--permanent request error----> rejected
+   |
+   +--429/5xx/network/timeout----> pending at next_attempt_at
+```
+
+A lease is not a delivery state. It is temporary ownership expressed by `lease_owner` and `leased_until`. `accepted`, `confirmed`, `expired`, and `rejected` are terminal for the ordering barrier. Waiting for confirmation would let a lost callback block every later notification for that recipient, so gateway acceptance—not handset receipt—is the service's ordering boundary.
+
+Events are `pending`, `completed`, `completed_no_devices`, or `completed_with_errors`. Event rows are locked while terminal device results are persisted so two devices completing concurrently cannot leave stale aggregate state.
+
+## Acceptance and concurrency
+
+`POST /notify` starts a short transaction and takes a transaction-scoped PostgreSQL advisory lock derived from `event_id`. It then checks for an existing fingerprint, atomically assigns the recipient sequence, snapshots active devices, and inserts the event plus one delivery per device. Concurrent copies of one event serialize without producing expected unique-constraint errors; the primary key remains the final integrity authority. Matching copies return `202`, while conflicting immutable payloads return `409`.
+
+The scheduler claims due delivery rows using `FOR UPDATE SKIP LOCKED`. Its correlated `NOT EXISTS` clause is the recipient ordering barrier. The transaction commits before HTTP begins. Results are persisted only when lease owner and attempt number still match, preventing a stale worker from overwriting reclaimed work.
+
+Normal work can hold only the shared portion of the bounded gateway slots. Reserved workers read high-priority work only; shared workers prefer high and otherwise process normal work. Multiple devices for the same event can run concurrently, while another recipient is never globally blocked.
+
+## Retries, expiry, and crashes
+
+Rate limits honor either form of `Retry-After`. Other transient responses use capped exponential equal jitter; high-priority delay is multiplied by a configurable factor. An ambiguous timeout waits at least one additional request-timeout window before retrying so a late gateway acceptance/callback can settle first. There is no retry-count cutoff.
+
+Device registrations have monotonically increasing versions. Deliveries snapshot the version. A `410` deactivates the device only when that version is still current and expires pending deliveries for the same token/version. A later explicit registration therefore wins over a delayed response from an older delivery.
+
+Claims create attempt audit rows. Reclaiming an expired lease marks its prior in-progress attempt as lease-expired before creating the next attempt. SIGTERM stops new claims and cancels bounded work; `kill -9` relies solely on lease expiry.
+
+The irreducible ambiguity is a crash after external acceptance but before local persistence. Without gateway idempotency or status lookup, retrying can duplicate an external side effect while not retrying can lose it. The service chooses at-least-once recovery and makes that limitation visible.
+
+## Operations
+
+Migrations run before the API starts, protected by a PostgreSQL advisory lock. Readiness requires database connectivity and no pending migrations; gateway downtime does not stop durable acceptance. Metrics avoid event, user, and token labels. Logs omit notification content and hash device tokens.

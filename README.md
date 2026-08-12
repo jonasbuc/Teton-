@@ -1,3 +1,110 @@
+# Candidate implementation: durable mobile notifications
+
+This repository contains a .NET 8 notification API that persists events and delivery work in PostgreSQL before acknowledging callers. It uses per-recipient sequences, database-enforced idempotency, durable leases, priority-reserved worker capacity, and explicit gateway retry classification.
+
+## Architecture
+
+```text
+Client --POST /notify--> API --transaction--> PostgreSQL
+                                             event + device snapshot + deliveries
+                                                        |
+                                                        v
+                                             bounded delivery workers
+                                                        |
+                                                        v
+Mock gateway <--POST /push------------------------------+
+     |
+     +--POST /callbacks/push--> API --> PostgreSQL
+```
+
+PostgreSQL is both the system of record and durable queue. In-memory channels only accelerate already-leased database rows.
+
+## Reliability invariants
+
+1. `event_id` is unique and conflicting reuse returns `409`; `(event_id, device_token)` is also unique.
+2. Event acceptance, recipient sequencing, active-device snapshotting, and delivery creation share one transaction.
+3. A later recipient event is not claimable while an earlier event has any pending delivery.
+4. High priority can bypass other recipients, while reserved capacity prevents a normal backlog from taking every gateway slot.
+5. Claims use expiring leases and `FOR UPDATE SKIP LOCKED`; no database transaction spans a gateway request.
+6. A `410` invalidates only the matching device registration version and expires already-pending deliveries for that version.
+
+## Run locally
+
+The simplest path starts PostgreSQL, the challenge gateway, and the API together:
+
+```bash
+docker compose up --build
+curl http://localhost:9090/health/ready
+```
+
+For native API development, start PostgreSQL and the gateway, then run:
+
+```bash
+docker compose up -d postgres mock-gateway
+ASPNETCORE_URLS=http://localhost:9090 \
+  ConnectionStrings__Notifications='Host=localhost;Port=5433;Database=teton_notifications;Username=teton;Password=teton;Maximum Pool Size=300' \
+  dotnet run --project src/TetonNotifications.Api
+```
+
+Configuration uses normal ASP.NET Core environment variables, including:
+
+```text
+ConnectionStrings__Notifications
+Gateway__BaseUrl
+Gateway__CallbackBaseUrl
+Gateway__RequestTimeoutMs
+Worker__MaxConcurrency
+Worker__ReservedHighPriorityConcurrency
+Worker__PollIntervalMs
+Worker__LeaseDurationSeconds
+Worker__BatchSize
+Retry__BaseDelayMs
+Retry__MaxDelayMs
+Retry__HighPriorityDelayFactor
+```
+
+## Tests and challenge harness
+
+```bash
+dotnet test
+
+# The public harness does not register devices, so prepare them through the API.
+python3 scripts/register-test-devices.py --users 500 --devices-per-user 2
+make smoke SERVICE_URL=http://localhost:9090
+make baseline SERVICE_URL=http://localhost:9090
+make burst SERVICE_URL=http://localhost:9090
+
+# Restart Compose with the adversarial gateway profile before this run.
+FAIL_5XX_RATE=0.3 DROP_RATE=0.1 docker compose up -d --force-recreate mock-gateway
+python3 scripts/register-test-devices.py --users 500 --devices-per-user 2
+make adversarial SERVICE_URL=http://localhost:9090
+
+python3 scripts/crash-recovery-test.py
+```
+
+Re-register test devices before each scenario because gateway `410` responses intentionally deactivate tokens.
+
+The public evaluator samples gateway attempts only five seconds after submission. Durable retries continue after that scorecard; inspect `GET /events/{eventId}` or the `deliveries_pending` metric to distinguish delayed work from loss.
+
+## Observability
+
+- `GET /events/{eventId}` — event sequence and per-device state/attempt summary
+- `GET /health/live` — process liveness
+- `GET /health/ready` — PostgreSQL and migration readiness
+- `GET /metrics` — Prometheus text metrics
+
+Logs contain correlation identifiers, outcomes, lease/attempt data, and hashed token references. Notification contents and raw device tokens are not logged.
+
+## Known tradeoff
+
+An external gateway without an idempotency key cannot provide mathematical exactly-once side effects across every crash boundary. If it accepts a push and the process dies before recording the response, retrying preserves at-least-once delivery but can theoretically duplicate the external effect. This implementation prevents duplicate fan-out from repeated `/notify` calls and concurrent workers, records acceptance before advancing recipient order, and documents the remaining ambiguity rather than claiming exactly-once behavior.
+
+Implementation details and state transitions are in [`docs/design.md`](docs/design.md).
+
+---
+
+## Original challenge brief (retained unchanged)
+
 # Teton Challenge, Robust Mobile Notifications
 
 > **No prior experience required. The solution is the signal.**

@@ -6,6 +6,10 @@ venv/
 target/
 dist/
 build/
+bin/
+obj/
+TestResults/
+.testcontainers.properties
 .idea/
 .vscode/
 .DS_Store

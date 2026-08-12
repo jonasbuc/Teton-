@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../TetonNotifications.Domain/TetonNotifications.Domain.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,11 @@
+.git
+.github
+**/bin
+**/obj
+**/TestResults
+.env*
+eval
+load_harness
+example_solution
+README.md
+SUBMISSION.md
