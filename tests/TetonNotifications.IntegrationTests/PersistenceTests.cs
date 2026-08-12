@@ -1,6 +1,11 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using TetonNotifications.Application;
 using TetonNotifications.Domain;
+using TetonNotifications.Infrastructure;
+using TetonNotifications.Infrastructure.Dispatch;
 using TetonNotifications.Infrastructure.Persistence;
 
 namespace TetonNotifications.IntegrationTests;
@@ -73,6 +78,38 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         var device = await verification.Devices.SingleAsync(CancellationToken.None);
         Assert.False(device.IsActive);
         Assert.Equal(2, device.RegistrationVersion);
+    }
+
+    [Fact]
+    public async Task AcceptanceSnapshot_SerializesWithDeviceInvalidation()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await using var blocker = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        await using var transaction = await blocker.Database.BeginTransactionAsync(CancellationToken.None);
+        var device = await blocker.Devices
+            .FromSqlInterpolated($"SELECT * FROM devices WHERE token = {"token_1"} FOR UPDATE")
+            .SingleAsync(CancellationToken.None);
+
+        var acceptance = fixture.Notifications.AcceptAsync(
+            Notification("evt_snapshot_race", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        Assert.NotSame(acceptance, await Task.WhenAny(acceptance, Task.Delay(150)));
+
+        device.IsActive = false;
+        device.RegistrationVersion++;
+        device.InvalidatedAt = DateTimeOffset.UtcNow;
+        device.InvalidationReason = "test_invalidation";
+        device.UpdatedAt = DateTimeOffset.UtcNow;
+        await blocker.SaveChangesAsync(CancellationToken.None);
+        await transaction.CommitAsync(CancellationToken.None);
+        await acceptance;
+
+        var diagnostic = await fixture.Notifications.GetEventAsync(
+            "evt_snapshot_race", CancellationToken.None);
+        Assert.Equal(NotificationEventStatus.CompletedNoDevices, diagnostic!.Status);
+        Assert.Empty(diagnostic.Devices);
     }
 
     [Fact]
@@ -204,6 +241,49 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TokenExpiry_ExpiresAllQueuedDeliveriesForTheSameRegistrationVersion()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "expired_token", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_first", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_second", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var expiredBefore = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "deliveries_expired_total");
+        var first = Assert.Single(await fixture.Deliveries.ClaimAsync(
+            ClaimMode.NormalOnly, 10, "worker:expiry", TimeSpan.FromSeconds(15), CancellationToken.None));
+
+        await fixture.Deliveries.PersistResultAsync(
+            first,
+            new GatewayResult(
+                GatewayOutcome.TokenExpired,
+                410,
+                null,
+                "token_expired",
+                "expired",
+                TimeSpan.FromMilliseconds(5)),
+            null,
+            CancellationToken.None);
+
+        await using var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        Assert.Equal(2, await context.Deliveries.CountAsync(
+            x => x.Status == DeliveryStatus.Expired,
+            CancellationToken.None));
+        Assert.Equal(2, await context.NotificationEvents.CountAsync(
+            x => x.Status == NotificationEventStatus.Completed,
+            CancellationToken.None));
+        var expiredAfter = MetricValue(
+            await fixture.Metrics.RenderPrometheusAsync(CancellationToken.None),
+            "deliveries_expired_total");
+        Assert.Equal(2, expiredAfter - expiredBefore);
+    }
+
+    [Fact]
     public async Task TransientFailure_RemainsDurableUntilRetryIsDue()
     {
         await fixture.Notifications.RegisterDeviceAsync(
@@ -240,6 +320,63 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         var second = Assert.Single(await fixture.Deliveries.ClaimAsync(
             ClaimMode.NormalOnly, 1, "worker:retry", TimeSpan.FromSeconds(15), CancellationToken.None));
         Assert.Equal(2, second.AttemptNumber);
+    }
+
+    [Fact]
+    public async Task Dispatcher_HonorsRateLimitBeforeEventuallyAccepting()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_rate_limit", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var retryAfter = DateTimeOffset.UtcNow.AddMilliseconds(500);
+        var gateway = new ScriptedGateway(
+            GatewayFailure(GatewayOutcome.RateLimited, 429, retryAfter),
+            Accepted());
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => gateway.CallCount >= 1, TimeSpan.FromSeconds(5));
+            await Task.Delay(150);
+            Assert.Equal(1, gateway.CallCount);
+            await WaitUntilAsync(() => gateway.CallCount >= 2, TimeSpan.FromSeconds(5));
+            Assert.True(gateway.CallTimes[1] >= retryAfter);
+            await WaitForDeliveryStatusAsync("evt_rate_limit", DeliveryStatus.Accepted);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_RetriesTransientFailureUntilAccepted()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Android),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_transient", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var gateway = new ScriptedGateway(
+            GatewayFailure(GatewayOutcome.TransientFailure, 503),
+            Accepted());
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitForDeliveryStatusAsync("evt_transient", DeliveryStatus.Accepted);
+            Assert.Equal(2, gateway.CallCount);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
     }
 
     [Fact]
@@ -313,4 +450,132 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         null,
         null,
         TimeSpan.FromMilliseconds(10));
+
+    private static GatewayResult GatewayFailure(
+        GatewayOutcome outcome,
+        int status,
+        DateTimeOffset? retryAfter = null) => new(
+        outcome,
+        status,
+        retryAfter,
+        "scripted_failure",
+        "scripted gateway failure",
+        TimeSpan.FromMilliseconds(10));
+
+    private DeliveryDispatcher CreateDispatcher(IPushGateway gateway) => new(
+        fixture.Deliveries,
+        gateway,
+        Options.Create(new WorkerOptions
+        {
+            MaxConcurrency = 2,
+            ReservedHighPriorityConcurrency = 1,
+            BatchSize = 1,
+            PollIntervalMs = 10,
+            LeaseDurationSeconds = 15
+        }),
+        Options.Create(new RetryOptions
+        {
+            BaseDelayMs = 50,
+            MaxDelayMs = 50,
+            HighPriorityDelayFactor = 0.5
+        }),
+        Options.Create(new GatewayOptions
+        {
+            BaseUrl = "http://gateway.test",
+            CallbackBaseUrl = "http://service.test",
+            RequestTimeoutMs = 1_000
+        }),
+        TimeProvider.System,
+        NullLogger<DeliveryDispatcher>.Instance);
+
+    private async Task WaitForDeliveryStatusAsync(string eventId, DeliveryStatus expected)
+    {
+        await WaitUntilAsync(async () =>
+        {
+            var diagnostic = await fixture.Notifications.GetEventAsync(eventId, CancellationToken.None);
+            return diagnostic?.Devices.Single().Status == expected;
+        }, TimeSpan.FromSeconds(5));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.Fail($"Condition was not met within {timeout}.");
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout)
+    {
+        var deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (await condition())
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.Fail($"Condition was not met within {timeout}.");
+    }
+
+    private static long MetricValue(string metrics, string name)
+    {
+        var line = metrics.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Single(value => value.StartsWith(name + " ", StringComparison.Ordinal));
+        return long.Parse(line[(name.Length + 1)..], CultureInfo.InvariantCulture);
+    }
+
+    private sealed class ScriptedGateway(params GatewayResult[] results) : IPushGateway
+    {
+        private readonly object _sync = new();
+        private readonly Queue<GatewayResult> _results = new(results);
+        private readonly List<DateTimeOffset> _callTimes = [];
+
+        public int CallCount
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _callTimes.Count;
+                }
+            }
+        }
+
+        public IReadOnlyList<DateTimeOffset> CallTimes
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _callTimes.ToArray();
+                }
+            }
+        }
+
+        public Task<GatewayResult> SendAsync(PushMessage message, CancellationToken cancellationToken)
+        {
+            lock (_sync)
+            {
+                _callTimes.Add(DateTimeOffset.UtcNow);
+                if (!_results.TryDequeue(out var result))
+                {
+                    throw new InvalidOperationException("The scripted gateway received an unexpected call.");
+                }
+
+                return Task.FromResult(result);
+            }
+        }
+    }
 }

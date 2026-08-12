@@ -18,6 +18,9 @@ public static class ServiceCollectionExtensions
     {
         var connectionString = configuration.GetConnectionString("Notifications")
             ?? throw new InvalidOperationException("ConnectionStrings:Notifications is required.");
+        var gatewayTimeoutMs = configuration.GetValue<int?>(
+            $"{GatewayOptions.SectionName}:{nameof(GatewayOptions.RequestTimeoutMs)}")
+            ?? new GatewayOptions().RequestTimeoutMs;
 
         services.AddSingleton(TimeProvider.System);
         services.AddDbContextFactory<NotificationsDbContext>(options =>
@@ -39,6 +42,10 @@ public static class ServiceCollectionExtensions
             .Validate(x => x.BatchSize >= 1 && x.BatchSize <= x.MaxConcurrency, "Worker batch size is invalid.")
             .Validate(x => x.PollIntervalMs is >= 10 and <= 10_000, "Worker poll interval is invalid.")
             .Validate(x => x.LeaseDurationSeconds is >= 5 and <= 3600, "Worker lease duration is invalid.")
+            .Validate(
+                x => TimeSpan.FromSeconds(x.LeaseDurationSeconds) >=
+                     TimeSpan.FromMilliseconds(gatewayTimeoutMs).Add(TimeSpan.FromSeconds(5)),
+                "Worker lease duration must be at least five seconds longer than the gateway timeout.")
             .ValidateOnStart();
         services.AddOptions<RetryOptions>()
             .Bind(configuration.GetSection(RetryOptions.SectionName))

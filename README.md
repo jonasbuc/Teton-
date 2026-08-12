@@ -43,8 +43,12 @@ For native API development, start PostgreSQL and the gateway, then run:
 docker compose up -d postgres mock-gateway
 ASPNETCORE_URLS=http://localhost:9090 \
   ConnectionStrings__Notifications='Host=localhost;Port=5433;Database=teton_notifications;Username=teton;Password=teton;Maximum Pool Size=300' \
+  Gateway__BaseUrl='http://localhost:9000' \
+  Gateway__CallbackBaseUrl='http://host.docker.internal:9090' \
   dotnet run --project src/TetonNotifications.Api
 ```
+
+`host.docker.internal` is required above because the gateway runs inside Compose while the API runs on the host. Compose maps that hostname on Linux as well as Docker Desktop.
 
 Configuration uses normal ASP.NET Core environment variables, including:
 
@@ -83,6 +87,7 @@ python3 scripts/crash-recovery-test.py
 ```
 
 Re-register test devices before each scenario because gateway `410` responses intentionally deactivate tokens.
+An explicit registration is authoritative: it reactivates an invalidated token, updates its owner/platform, and advances its registration version. Repeating an identical active registration is a database no-op.
 
 The public evaluator samples gateway attempts only five seconds after submission. Durable retries continue after that scorecard; inspect `GET /events/{eventId}` or the `deliveries_pending` metric to distinguish delayed work from loss.
 
@@ -92,6 +97,8 @@ The public evaluator samples gateway attempts only five seconds after submission
 - `GET /health/live` — process liveness
 - `GET /health/ready` — PostgreSQL and migration readiness
 - `GET /metrics` — Prometheus text metrics
+
+The worker lease is validated at startup to be at least five seconds longer than the configured gateway timeout, preventing a row from becoming reclaimable while its original HTTP request is still active.
 
 Logs contain correlation identifiers, outcomes, lease/attempt data, and hashed token references. Notification contents and raw device tokens are not logged.
 
