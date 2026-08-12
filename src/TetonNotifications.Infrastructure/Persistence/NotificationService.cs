@@ -18,6 +18,7 @@ public sealed class NotificationService(
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
         try
         {
+            // Same-event requests serialize here; a hash collision only delays an unrelated event.
             await AcquireEventLockAsync(context, transaction, command.EventId, cancellationToken);
             var existingHash = await context.NotificationEvents
                 .AsNoTracking()
@@ -32,10 +33,18 @@ public sealed class NotificationService(
 
             var sequence = await AssignSequenceAsync(context, transaction, command.RecipientUserId, cancellationToken);
             var now = timeProvider.GetUtcNow();
+            // The share lock makes the device snapshot serialize with registration, removal, and 410 invalidation.
+            // Without it, an event could commit an obsolete registration version just after invalidation scanned.
             var devices = await context.Devices
+                .FromSqlInterpolated($"""
+                    SELECT *
+                    FROM devices
+                    WHERE user_id = {command.RecipientUserId}
+                      AND is_active = TRUE
+                    ORDER BY token
+                    FOR SHARE
+                    """)
                 .AsNoTracking()
-                .Where(x => x.UserId == command.RecipientUserId && x.IsActive)
-                .OrderBy(x => x.Token)
                 .ToListAsync(cancellationToken);
 
             var notification = new NotificationEvent
@@ -190,6 +199,7 @@ public sealed class NotificationService(
         }
 
         var now = timeProvider.GetUtcNow();
+        var previousStatus = delivery.Status;
         delivery.Status = DeliveryStatus.Confirmed;
         delivery.ConfirmedAt = command.DeliveredAt.ToUniversalTime();
         delivery.UpdatedAt = now;
@@ -203,7 +213,10 @@ public sealed class NotificationService(
         await context.SaveChangesAsync(cancellationToken);
         await CompleteEventIfTerminalAsync(context, notification, now, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        metrics.DeliveryConfirmed();
+        metrics.DeliveryConfirmed(
+            command.DeliveredAt.ToUniversalTime() - notification.AcceptedAt,
+            delivery.AttemptCount,
+            becameTerminal: previousStatus == DeliveryStatus.Pending);
         return CallbackResult.Confirmed;
     }
 

@@ -1,4 +1,7 @@
 using System.Globalization;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using TetonNotifications.Application;
 using TetonNotifications.Domain;
 using TetonNotifications.Infrastructure;
@@ -80,6 +83,31 @@ public sealed class CoreLogicTests
 
         Assert.DoesNotContain(token, TokenReference.Create(token), StringComparison.Ordinal);
         Assert.Equal("***oken", TokenReference.Redact(token));
+    }
+
+    [Fact]
+    public void WorkerLease_MustOutliveGatewayTimeoutWithPersistenceMargin()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Notifications"] = "Host=localhost;Database=test;Username=test;Password=test",
+                ["Gateway:BaseUrl"] = "http://gateway.test",
+                ["Gateway:CallbackBaseUrl"] = "http://service.test",
+                ["Gateway:RequestTimeoutMs"] = "10000",
+                ["Worker:MaxConcurrency"] = "4",
+                ["Worker:ReservedHighPriorityConcurrency"] = "1",
+                ["Worker:BatchSize"] = "4",
+                ["Worker:LeaseDurationSeconds"] = "12"
+            })
+            .Build();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddNotificationInfrastructure(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        Assert.Throws<OptionsValidationException>(() =>
+            provider.GetRequiredService<IOptions<WorkerOptions>>().Value);
     }
 
     private static NotifyCommand Command(string body, DateTimeOffset occurredAt) => new(

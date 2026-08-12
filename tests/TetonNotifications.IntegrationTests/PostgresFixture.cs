@@ -18,8 +18,10 @@ public sealed class PostgresFixture : IAsyncLifetime
         .Build();
 
     public ServiceProvider Services { get; private set; } = null!;
+    public string ConnectionString => _postgres.GetConnectionString();
     public INotificationService Notifications => Services.GetRequiredService<INotificationService>();
     public IDeliveryStore Deliveries => Services.GetRequiredService<IDeliveryStore>();
+    public NotificationMetrics Metrics => Services.GetRequiredService<NotificationMetrics>();
     public IDbContextFactory<NotificationsDbContext> DbFactory =>
         Services.GetRequiredService<IDbContextFactory<NotificationsDbContext>>();
 
@@ -28,7 +30,7 @@ public sealed class PostgresFixture : IAsyncLifetime
         await _postgres.StartAsync();
         var values = new Dictionary<string, string?>
         {
-            ["ConnectionStrings:Notifications"] = _postgres.GetConnectionString(),
+            ["ConnectionStrings:Notifications"] = ConnectionString,
             ["Gateway:BaseUrl"] = "http://localhost:9000",
             ["Gateway:CallbackBaseUrl"] = "http://localhost:9090",
             ["Worker:MaxConcurrency"] = "4",

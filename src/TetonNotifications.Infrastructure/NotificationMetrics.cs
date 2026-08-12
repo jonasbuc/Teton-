@@ -26,6 +26,8 @@ public sealed class NotificationMetrics : IDisposable
     private readonly Counter<long> _recovered;
     private readonly Counter<long> _gatewayAttempts;
     private readonly Histogram<double> _gatewayDuration;
+    private readonly Histogram<double> _endToEndDuration;
+    private readonly Histogram<long> _deliveryAttempts;
     private readonly ConcurrentDictionary<GatewayOutcome, long> _outcomes = new();
     private long _receivedValue;
     private long _deduplicatedValue;
@@ -39,6 +41,10 @@ public sealed class NotificationMetrics : IDisposable
     private long _recoveredValue;
     private long _gatewayAttemptValue;
     private long _gatewayDurationTicks;
+    private long _endToEndCount;
+    private long _endToEndDurationTicks;
+    private long _deliveryAttemptCount;
+    private long _deliveryAttemptSum;
 
     public NotificationMetrics(IDbContextFactory<NotificationsDbContext> dbContextFactory)
     {
@@ -56,6 +62,8 @@ public sealed class NotificationMetrics : IDisposable
         _recovered = _meter.CreateCounter<long>("expired_leases_recovered_total");
         _gatewayAttempts = _meter.CreateCounter<long>("gateway_attempts_total");
         _gatewayDuration = _meter.CreateHistogram<double>("gateway_request_duration_seconds", "s");
+        _endToEndDuration = _meter.CreateHistogram<double>("delivery_end_to_end_seconds", "s");
+        _deliveryAttempts = _meter.CreateHistogram<long>("delivery_attempts", "attempts");
     }
 
     public void NotificationReceived(NotificationPriority priority)
@@ -73,10 +81,45 @@ public sealed class NotificationMetrics : IDisposable
         _claimed.Add(count);
     }
 
-    public void DeliveryAccepted() => Increment(ref _acceptedValue, _accepted);
-    public void DeliveryConfirmed() => Increment(ref _confirmedValue, _confirmed);
-    public void DeliveryExpired() => Increment(ref _expiredValue, _expired);
-    public void DeliveryRejected() => Increment(ref _rejectedValue, _rejected);
+    public void DeliveryAccepted(int attemptCount)
+    {
+        Increment(ref _acceptedValue, _accepted);
+        DeliveryBecameTerminal(attemptCount);
+    }
+
+    public void DeliveryConfirmed(TimeSpan endToEnd, int attemptCount, bool becameTerminal)
+    {
+        Increment(ref _confirmedValue, _confirmed);
+        var nonNegativeDuration = endToEnd < TimeSpan.Zero ? TimeSpan.Zero : endToEnd;
+        Interlocked.Increment(ref _endToEndCount);
+        Interlocked.Add(ref _endToEndDurationTicks, nonNegativeDuration.Ticks);
+        _endToEndDuration.Record(nonNegativeDuration.TotalSeconds);
+        if (becameTerminal)
+        {
+            // A callback may win the race with the HTTP response and be the first terminal transition.
+            DeliveryBecameTerminal(attemptCount);
+        }
+    }
+
+    public void DeliveriesExpired(IReadOnlyCollection<int> attemptCounts)
+    {
+        if (attemptCounts.Count == 0)
+        {
+            return;
+        }
+
+        Interlocked.Add(ref _expiredValue, attemptCounts.Count);
+        _expired.Add(attemptCounts.Count);
+        foreach (var attemptCount in attemptCounts)
+        {
+            DeliveryBecameTerminal(attemptCount);
+        }
+    }
+    public void DeliveryRejected(int attemptCount)
+    {
+        Increment(ref _rejectedValue, _rejected);
+        DeliveryBecameTerminal(attemptCount);
+    }
 
     public void DeliveryRetried(GatewayOutcome outcome)
     {
@@ -145,6 +188,13 @@ public sealed class NotificationMetrics : IDisposable
         builder.Append("gateway_request_duration_seconds_sum ")
             .Append(durationSeconds.ToString("R", CultureInfo.InvariantCulture))
             .Append('\n');
+        Append(builder, "delivery_end_to_end_seconds_count", Volatile.Read(ref _endToEndCount));
+        var endToEndSeconds = TimeSpan.FromTicks(Volatile.Read(ref _endToEndDurationTicks)).TotalSeconds;
+        builder.Append("delivery_end_to_end_seconds_sum ")
+            .Append(endToEndSeconds.ToString("R", CultureInfo.InvariantCulture))
+            .Append('\n');
+        Append(builder, "delivery_attempts_count", Volatile.Read(ref _deliveryAttemptCount));
+        Append(builder, "delivery_attempts_sum", Volatile.Read(ref _deliveryAttemptSum));
         return builder.ToString();
     }
 
@@ -154,6 +204,14 @@ public sealed class NotificationMetrics : IDisposable
     {
         Interlocked.Increment(ref field);
         counter.Add(1);
+    }
+
+    private void DeliveryBecameTerminal(int attemptCount)
+    {
+        var nonNegativeAttempts = Math.Max(0, attemptCount);
+        Interlocked.Increment(ref _deliveryAttemptCount);
+        Interlocked.Add(ref _deliveryAttemptSum, nonNegativeAttempts);
+        _deliveryAttempts.Record(nonNegativeAttempts);
     }
 
     private static async Task<int> ReadyEventCountAsync(

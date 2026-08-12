@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
+using NpgsqlTypes;
 using TetonNotifications.Application;
 using TetonNotifications.Domain;
 
@@ -37,6 +38,7 @@ public sealed class DeliveryStore(
                   AND d.next_attempt_at <= now()
                   AND (d.leased_until IS NULL OR d.leased_until <= now())
                   AND e.priority = @priority
+                  -- Recipient ordering is database-authoritative: every earlier delivery must be terminal.
                   AND NOT EXISTS (
                       SELECT 1
                       FROM notification_events earlier
@@ -110,11 +112,6 @@ public sealed class DeliveryStore(
                 .SetProperty(x => x.Outcome, AttemptOutcome.LeaseExpired)
                 .SetProperty(x => x.CompletedAt, now)
                 .SetProperty(x => x.ErrorCategory, "lease_expired"), cancellationToken);
-        if (recoveredAttempts > 0)
-        {
-            metrics.LeasesRecovered(recoveredAttempts);
-        }
-
         context.DeliveryAttempts.AddRange(claimed.Select(item => new DeliveryAttempt
         {
             AttemptId = item.AttemptId,
@@ -125,6 +122,11 @@ public sealed class DeliveryStore(
         }));
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (recoveredAttempts > 0)
+        {
+            metrics.LeasesRecovered(recoveredAttempts);
+        }
+
         metrics.DeliveriesClaimed(claimed.Count);
         return claimed;
     }
@@ -165,6 +167,7 @@ public sealed class DeliveryStore(
         delivery.LastErrorCode = result.ErrorCode;
         delivery.LastErrorMessage = Sanitize(result.ErrorMessage);
         delivery.UpdatedAt = now;
+        IReadOnlyCollection<int>? expiredAttemptCounts = null;
 
         switch (result.Outcome)
         {
@@ -172,18 +175,20 @@ public sealed class DeliveryStore(
                 delivery.Status = DeliveryStatus.Accepted;
                 delivery.AcceptedByGatewayAt = now;
                 ReleaseLease(delivery);
-                metrics.DeliveryAccepted();
                 break;
 
             case GatewayOutcome.TokenExpired:
-                await ExpireTokenVersionAsync(context, delivery, result, now, cancellationToken);
-                metrics.DeliveryExpired();
+                expiredAttemptCounts = await ExpireTokenVersionAsync(
+                    context,
+                    delivery,
+                    result,
+                    now,
+                    cancellationToken);
                 break;
 
             case GatewayOutcome.PermanentRejection:
                 delivery.Status = DeliveryStatus.Rejected;
                 ReleaseLease(delivery);
-                metrics.DeliveryRejected();
                 break;
 
             case GatewayOutcome.RateLimited:
@@ -192,7 +197,6 @@ public sealed class DeliveryStore(
                 delivery.Status = DeliveryStatus.Pending;
                 delivery.NextAttemptAt = nextAttemptAt ?? now;
                 ReleaseLease(delivery);
-                metrics.DeliveryRetried(result.Outcome);
                 break;
 
             default:
@@ -202,16 +206,45 @@ public sealed class DeliveryStore(
         await context.SaveChangesAsync(cancellationToken);
         await NotificationService.CompleteEventIfTerminalAsync(context, notification, now, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        switch (result.Outcome)
+        {
+            case GatewayOutcome.Accepted:
+                metrics.DeliveryAccepted(workItem.AttemptNumber);
+                break;
+            case GatewayOutcome.TokenExpired:
+                metrics.DeliveriesExpired(expiredAttemptCounts!);
+                break;
+            case GatewayOutcome.PermanentRejection:
+                metrics.DeliveryRejected(workItem.AttemptNumber);
+                break;
+            case GatewayOutcome.RateLimited:
+            case GatewayOutcome.TransientFailure:
+            case GatewayOutcome.AmbiguousTimeout:
+                metrics.DeliveryRetried(result.Outcome);
+                break;
+        }
+
         metrics.GatewayAttempt(result);
     }
 
-    private static async Task ExpireTokenVersionAsync(
+    private static async Task<IReadOnlyCollection<int>> ExpireTokenVersionAsync(
         NotificationsDbContext context,
         NotificationDelivery current,
         GatewayResult result,
         DateTimeOffset now,
         CancellationToken cancellationToken)
     {
+        var device = await context.Devices
+            .FromSqlInterpolated($"SELECT * FROM devices WHERE token = {current.DeviceToken} FOR UPDATE")
+            .SingleOrDefaultAsync(cancellationToken);
+        if (device is not null && device.RegistrationVersion == current.DeviceRegistrationVersion)
+        {
+            device.IsActive = false;
+            device.InvalidatedAt = now;
+            device.InvalidationReason = "gateway_410";
+            device.UpdatedAt = now;
+        }
+
         var affectedEventIds = await context.Deliveries
             .Where(x => x.DeviceToken == current.DeviceToken &&
                         x.DeviceRegistrationVersion == current.DeviceRegistrationVersion &&
@@ -231,27 +264,40 @@ public sealed class DeliveryStore(
                 """, cancellationToken);
         }
 
-        await context.Devices
-            .Where(x => x.Token == current.DeviceToken &&
-                        x.RegistrationVersion == current.DeviceRegistrationVersion)
-            .ExecuteUpdateAsync(update => update
-                .SetProperty(x => x.IsActive, false)
-                .SetProperty(x => x.InvalidatedAt, now)
-                .SetProperty(x => x.InvalidationReason, "gateway_410")
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken);
-
-        await context.Deliveries
-            .Where(x => x.DeviceToken == current.DeviceToken &&
-                        x.DeviceRegistrationVersion == current.DeviceRegistrationVersion &&
-                        x.Status == DeliveryStatus.Pending)
-            .ExecuteUpdateAsync(update => update
-                .SetProperty(x => x.Status, DeliveryStatus.Expired)
-                .SetProperty(x => x.LastGatewayStatus, result.HttpStatus)
-                .SetProperty(x => x.LastErrorCode, result.ErrorCode)
-                .SetProperty(x => x.LastErrorMessage, Sanitize(result.ErrorMessage))
-                .SetProperty(x => x.LeaseOwner, (string?)null)
-                .SetProperty(x => x.LeasedUntil, (DateTimeOffset?)null)
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken);
+        var connection = (NpgsqlConnection)context.Database.GetDbConnection();
+        await using var expire = connection.CreateCommand();
+        expire.Transaction = (NpgsqlTransaction)context.Database.CurrentTransaction!.GetDbTransaction();
+        expire.CommandText = """
+            UPDATE deliveries
+            SET status = 'expired',
+                last_gateway_status = @gateway_status,
+                last_error_code = @error_code,
+                last_error_message = @error_message,
+                lease_owner = NULL,
+                leased_until = NULL,
+                updated_at = @updated_at
+            WHERE device_token = @device_token
+              AND device_registration_version = @registration_version
+              AND status = 'pending'
+            RETURNING attempt_count;
+            """;
+        expire.Parameters.Add("gateway_status", NpgsqlDbType.Integer).Value =
+            (object?)result.HttpStatus ?? DBNull.Value;
+        expire.Parameters.Add("error_code", NpgsqlDbType.Text).Value =
+            (object?)result.ErrorCode ?? DBNull.Value;
+        expire.Parameters.Add("error_message", NpgsqlDbType.Text).Value =
+            (object?)Sanitize(result.ErrorMessage) ?? DBNull.Value;
+        expire.Parameters.AddWithValue("updated_at", now);
+        expire.Parameters.AddWithValue("device_token", current.DeviceToken);
+        expire.Parameters.AddWithValue("registration_version", current.DeviceRegistrationVersion);
+        var expiredAttemptCounts = new List<int>();
+        await using (var reader = await expire.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                expiredAttemptCounts.Add(reader.GetInt32(0));
+            }
+        }
 
         current.Status = DeliveryStatus.Expired;
         current.UpdatedAt = now;
@@ -262,6 +308,8 @@ public sealed class DeliveryStore(
             var notification = await context.NotificationEvents.SingleAsync(x => x.EventId == eventId, cancellationToken);
             await NotificationService.CompleteEventIfTerminalAsync(context, notification, now, cancellationToken);
         }
+
+        return expiredAttemptCounts;
     }
 
     private static void ReleaseLease(NotificationDelivery delivery)

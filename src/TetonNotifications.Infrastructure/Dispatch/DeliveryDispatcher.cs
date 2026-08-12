@@ -41,6 +41,7 @@ public sealed class DeliveryDispatcher : BackgroundService
         _timeProvider = timeProvider;
         _logger = logger;
 
+        // Normal work receives only shared permits; reserved consumers and permits remain available to high priority.
         var sharedConcurrency = _worker.MaxConcurrency - _worker.ReservedHighPriorityConcurrency;
         _high = Channel.CreateBounded<DeliveryWorkItem>(new BoundedChannelOptions(_worker.MaxConcurrency)
         {
@@ -268,9 +269,15 @@ public sealed class DeliveryDispatcher : BackgroundService
             callbackUrl);
         var result = await _gateway.SendAsync(message, cancellationToken);
         var nextAttemptAt = CalculateNextAttempt(workItem, result);
+        var retryDelayMs = nextAttemptAt is { } retryAt
+            ? Math.Max(0, (retryAt - _timeProvider.GetUtcNow()).TotalMilliseconds)
+            : (double?)null;
+        activity?.SetTag("http.response.status_code", result.HttpStatus);
+        activity?.SetTag("notification.gateway_outcome", result.Outcome.ToString().ToLowerInvariant());
+        activity?.SetTag("notification.gateway_duration_ms", result.Duration.TotalMilliseconds);
 
         _logger.LogInformation(
-            "Gateway attempt completed EventId {EventId} RecipientUserId {RecipientUserId} RecipientSequence {RecipientSequence} DeliveryId {DeliveryId} TokenRef {TokenRef} Priority {Priority} Attempt {Attempt} GatewayStatus {GatewayStatus} Outcome {Outcome} RetryAt {RetryAt} Worker {Worker}",
+            "Gateway attempt completed EventId {EventId} RecipientUserId {RecipientUserId} RecipientSequence {RecipientSequence} DeliveryId {DeliveryId} TokenRef {TokenRef} Priority {Priority} Attempt {Attempt} GatewayStatus {GatewayStatus} Outcome {Outcome} RetryAt {RetryAt} RetryDelayMs {RetryDelayMs} LeaseOwner {LeaseOwner} DurationMs {DurationMs} Worker {Worker}",
             workItem.EventId,
             workItem.RecipientUserId,
             workItem.RecipientSequence,
@@ -281,6 +288,9 @@ public sealed class DeliveryDispatcher : BackgroundService
             result.HttpStatus,
             result.Outcome.ToString().ToLowerInvariant(),
             nextAttemptAt,
+            retryDelayMs,
+            workItem.LeaseOwner,
+            result.Duration.TotalMilliseconds,
             workerNumber);
         await _store.PersistResultAsync(workItem, result, nextAttemptAt, cancellationToken);
     }
@@ -311,6 +321,7 @@ public sealed class DeliveryDispatcher : BackgroundService
             Random.Shared.NextDouble());
         if (result.Outcome == GatewayOutcome.AmbiguousTimeout)
         {
+            // A late callback can settle the attempt during this window before a potentially duplicate retry.
             var ambiguityWindow = TimeSpan.FromMilliseconds(_gatewayOptions.RequestTimeoutMs);
             if (delay < ambiguityWindow)
             {

@@ -14,7 +14,7 @@
 
 1. Exactly-once external delivery is impossible when a non-idempotent gateway accepts a request and the worker dies before recording the response. I prevent duplicate fan-out and concurrent sends, then favor at-least-once recovery for the remaining ambiguous timeout/crash window.
 2. Per-user ordering is enforced by recipient sequences and the database claim query, while users and devices within the same event remain parallel. Gateway acceptance crosses the barrier; waiting forever for a possibly lost callback would block the recipient stream.
-3. Normal work is capped below total concurrency, reserving gateway capacity for newly eligible high-priority events without letting priority overtake an earlier event for the same recipient.
+3. A short timeout improves latency but increases ambiguity if the gateway accepts late. Timeouts retry conservatively only after another full timeout window, and leases are required to outlive the HTTP timeout so two workers cannot send concurrently.
 
 ## How to run it locally
 

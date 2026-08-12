@@ -6,4 +6,11 @@
     <ProjectReference Include="../TetonNotifications.Application/TetonNotifications.Application.csproj" />
     <ProjectReference Include="../TetonNotifications.Infrastructure/TetonNotifications.Infrastructure.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Required by dotnet-ef when the executable startup project differs from the migrations project. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="8.0.11">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
 </Project>
