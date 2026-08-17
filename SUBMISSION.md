@@ -1,7 +1,7 @@
 # Submission, Robust Mobile Notifications
 
 **Name:** Jonas Buchner
-**Contact:** Included with the application email
+**Contact:** Included with the application email OR Jonasbuchner36@gmail.com
 **Repository:** https://github.com/jonasbuc/Teton-
 
 ## Stack
