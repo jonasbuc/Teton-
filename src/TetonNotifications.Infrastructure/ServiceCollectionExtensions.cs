@@ -16,16 +16,10 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        var connectionString = configuration.GetConnectionString("Notifications")
-            ?? throw new InvalidOperationException("ConnectionStrings:Notifications is required.");
+        services.AddNotificationPersistence(configuration);
         var gatewayTimeoutMs = configuration.GetValue<int?>(
             $"{GatewayOptions.SectionName}:{nameof(GatewayOptions.RequestTimeoutMs)}")
             ?? new GatewayOptions().RequestTimeoutMs;
-
-        services.AddSingleton(TimeProvider.System);
-        services.AddDbContextFactory<NotificationsDbContext>(options =>
-            options.UseNpgsql(connectionString, npgsql =>
-                npgsql.MigrationsAssembly(typeof(NotificationsDbContext).Assembly.FullName)));
 
         services.AddOptions<GatewayOptions>()
             .Bind(configuration.GetSection(GatewayOptions.SectionName))
@@ -53,8 +47,6 @@ public static class ServiceCollectionExtensions
             .Validate(x => x.HighPriorityDelayFactor is > 0 and <= 1, "High-priority retry factor must be in (0, 1].")
             .ValidateOnStart();
 
-        services.AddSingleton<NotificationMetrics>();
-        services.AddSingleton<INotificationService, NotificationService>();
         services.AddSingleton<IDeliveryStore, DeliveryStore>();
         services.AddHttpClient<IPushGateway, PushGatewayClient>((provider, client) =>
         {
@@ -63,6 +55,21 @@ public static class ServiceCollectionExtensions
             client.Timeout = Timeout.InfiniteTimeSpan;
         });
         services.AddHostedService<DeliveryDispatcher>();
+        return services;
+    }
+
+    public static IServiceCollection AddNotificationPersistence(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var connectionString = configuration.GetConnectionString("Notifications")
+            ?? throw new InvalidOperationException("ConnectionStrings:Notifications is required.");
+        services.AddSingleton(TimeProvider.System);
+        services.AddDbContextFactory<NotificationsDbContext>(options =>
+            options.UseNpgsql(connectionString, npgsql =>
+                npgsql.MigrationsAssembly(typeof(NotificationsDbContext).Assembly.FullName)));
+        services.AddSingleton<NotificationMetrics>();
+        services.AddSingleton<INotificationService, NotificationService>();
         services.AddSingleton<DatabaseReadiness>();
         return services;
     }

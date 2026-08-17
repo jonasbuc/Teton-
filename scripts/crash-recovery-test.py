@@ -2,6 +2,7 @@
 """Hard-kill the service during active work and verify durable, duplicate-free recovery."""
 
 import collections
+import argparse
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from urllib.request import Request, urlopen
 
 
 SERVICE_URL = "http://localhost:9090"
+CALLBACK_URL = "http://localhost:9091"
 GATEWAY_URL = "http://localhost:9000"
 TERMINAL = {"completed", "completed_no_devices", "completed_with_errors"}
 
@@ -33,11 +35,11 @@ def request(
         return response.status, json.loads(body) if body else {}
 
 
-def wait_ready(timeout: int = 90) -> None:
+def wait_ready(base_url: str = SERVICE_URL, timeout: int = 90) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            status, _ = request("GET", "/health/ready")
+            status, _ = request("GET", "/health/ready", base_url=base_url)
             if status == 200:
                 return
         except (URLError, ConnectionError):
@@ -47,6 +49,13 @@ def wait_ready(timeout: int = 90) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--full-outage",
+        action="store_true",
+        help="also stop callback ingress and report, rather than reject, external ambiguity",
+    )
+    args = parser.parse_args()
     compose_environment = os.environ.copy()
     compose_environment.update({
         "FAIL_5XX_RATE": "0",
@@ -56,11 +65,15 @@ def main() -> None:
         "CALLBACK_DELAY_MS": "200",
     })
     subprocess.run(
-        ["docker", "compose", "up", "-d", "--build", "postgres", "mock-gateway", "notification-service"],
+        [
+            "docker", "compose", "up", "-d", "--build",
+            "postgres", "mock-gateway", "callback-ingress", "notification-service",
+        ],
         check=True,
         env=compose_environment,
     )
     wait_ready()
+    wait_ready(CALLBACK_URL)
     request("POST", "/_reset", base_url=GATEWAY_URL)
     event_ids = []
     expected_pairs = set()
@@ -88,12 +101,22 @@ def main() -> None:
 
     time.sleep(0.2)
     subprocess.run(["docker", "compose", "kill", "-s", "KILL", "notification-service"], check=True)
+    if args.full_outage:
+        subprocess.run(["docker", "compose", "kill", "-s", "KILL", "callback-ingress"], check=True)
+        # Keep every confirmation writer unavailable while already-scheduled callbacks fire.
+        time.sleep(1.5)
+    else:
+        wait_ready(CALLBACK_URL)
+    restart_services = ["docker", "compose", "up", "-d", "notification-service"]
+    if args.full_outage:
+        restart_services.append("callback-ingress")
     subprocess.run(
-        ["docker", "compose", "up", "-d", "notification-service"],
+        restart_services,
         check=True,
         env=compose_environment,
     )
     wait_ready()
+    wait_ready(CALLBACK_URL)
 
     pending = set(event_ids)
     diagnostics = {}
@@ -122,9 +145,6 @@ def main() -> None:
     duplicate_successes = {
         pair: count for pair, count in successful_counts.items() if count > 1
     }
-    if duplicate_successes:
-        raise RuntimeError(f"duplicate gateway accepts after crash: {duplicate_successes}")
-
     inappropriate = []
     for event_id, token in expected_pairs:
         device = diagnostics[event_id]["devices"][0]
@@ -149,13 +169,18 @@ def main() -> None:
             current[1] < previous[1]
             for previous, current in zip(by_sequence, by_sequence[1:])
         )
-    if ordering_violations:
+    if ordering_violations and not args.full_outage:
         raise RuntimeError(f"gateway ordering violations after crash: {ordering_violations}")
 
+    if duplicate_successes and not args.full_outage:
+        raise RuntimeError(f"duplicate gateway accepts after crash: {duplicate_successes}")
+
     print(
-        f"kill -9 recovery: {len(event_ids)}/{len(event_ids)} terminal, "
-        f"{len(successful_counts)} successful pairs, 0 duplicate accepts, "
-        "0 ordering violations"
+        f"{'whole-system' if args.full_outage else 'dispatcher-only'} kill -9 recovery: "
+        f"{len(event_ids)}/{len(event_ids)} terminal, "
+        f"{len(successful_counts)} unique successful pairs, "
+        f"{sum(count - 1 for count in successful_counts.values() if count > 1)} duplicate accepts, "
+        f"{ordering_violations} ordering violations"
     )
 
 

@@ -5,16 +5,12 @@ This repository contains a .NET 8 notification API that persists events and deli
 ## Architecture
 
 ```text
-Client --POST /notify--> API --transaction--> PostgreSQL
-                                             event + device snapshot + deliveries
+Client --POST /notify--> API/dispatcher --transaction--> PostgreSQL
+                                  |          event + device snapshot + deliveries
+                                  +--POST /push--> Mock gateway
                                                         |
                                                         v
-                                             bounded delivery workers
-                                                        |
-                                                        v
-Mock gateway <--POST /push------------------------------+
-     |
-     +--POST /callbacks/push--> API --> PostgreSQL
+                                independent callback ingress --> PostgreSQL
 ```
 
 PostgreSQL is both the system of record and durable queue. In-memory channels only accelerate already-leased database rows.
@@ -23,17 +19,17 @@ PostgreSQL is both the system of record and durable queue. In-memory channels on
 
 1. `event_id` is unique and conflicting reuse returns `409`; `(event_id, device_token)` is also unique.
 2. Event acceptance, recipient sequencing, active-device snapshotting, and delivery creation share one transaction.
-3. A later recipient event is not claimable while an earlier event has any pending delivery.
+3. Each `(recipient, device token)` is an ordered stream: a later event waits only for an earlier pending delivery to that same token. A slow tablet cannot block the recipient's phone.
 4. High priority can bypass other recipients, while reserved capacity prevents a normal backlog from taking every gateway slot.
 5. Claims use expiring leases and `FOR UPDATE SKIP LOCKED`; no database transaction spans a gateway request.
 6. A `410` invalidates only the matching device registration version and expires already-pending deliveries for that version.
 
 ## Run locally
 
-The simplest path starts PostgreSQL, the challenge gateway, and the API together:
+The simplest path starts PostgreSQL, the challenge gateway, the API/dispatcher, and the independent callback-ingress process together:
 
 ```bash
-docker compose up --build
+docker compose up -d --build --wait
 curl http://localhost:9090/health/ready
 ```
 
@@ -84,12 +80,19 @@ python3 scripts/register-test-devices.py --users 500 --devices-per-user 2
 make adversarial SERVICE_URL=http://localhost:9090
 
 python3 scripts/crash-recovery-test.py
+python3 scripts/full-outage-ambiguity-test.py
+python3 scripts/ordering-audit.py --runs 10
+python3 scripts/priority-audit.py
 
-# Reproducible 10,000-event developer audit; this resets the Compose database.
+# Rate-shaped 10,000-event audit; this resets the Compose database and gateway.
 FAIL_5XX_RATE=0.05 DROP_RATE=0.01 TOKEN_EXPIRY_RATE=0.02 \
   LATENCY_MAX_MS=4000 CALLBACK_DELAY_MS=200 \
-  python3 scripts/load-audit.py --events 10000 --users 500 --rps 300 \
-  --duplicate-every 20 --workers 256 --eventual-timeout 300 --reset-database
+  python3 scripts/load-audit.py --events 10000 --users 500 --shape challenge \
+  --rps 100 --burst-rps 300 --duplicate-every 20 --eventual-timeout 600 --reset-database
+
+# Separate all-at-once saturation/drain analysis.
+python3 scripts/load-audit.py --events 10000 --users 500 --shape saturation \
+  --duplicate-every 20 --eventual-timeout 600 --reset-database
 ```
 
 Re-register test devices before each scenario because gateway `410` responses intentionally deactivate tokens.
@@ -97,7 +100,7 @@ An explicit registration is authoritative: it reactivates an invalidated token, 
 
 ## Observability
 
-- `GET /events/{eventId}` — event sequence and per-device state/attempt summary
+- `GET /events/{eventId}` — event sequence plus sanitized per-device and per-attempt diagnostics
 - `GET /health/live` — process liveness
 - `GET /health/ready` — PostgreSQL and migration readiness
 - `GET /metrics` — Prometheus text metrics
@@ -112,7 +115,7 @@ Logs contain correlation identifiers, outcomes, lease/attempt data, and hashed t
 
 ## Known tradeoff
 
-An external gateway without an idempotency key cannot provide mathematical exactly-once side effects across every crash boundary. If it accepts a push and the process dies before recording the response, retrying preserves at-least-once delivery but can theoretically duplicate the external effect. This implementation prevents duplicate fan-out from repeated `/notify` calls and concurrent workers, records acceptance before advancing recipient order, and documents the remaining ambiguity rather than claiming exactly-once behavior.
+Delivery confirmation is part of the correctness protocol, so Compose keeps callback ingestion outside the crash-prone dispatcher process. A dispatcher-only `kill -9` can therefore be recovered without resending an already confirmed push. The supplied `/push` contract has no idempotency key or delivery-status lookup. If every confirmation writer is down while that gateway accepts a request, perfect exactly-once recovery is therefore impossible without a future gateway contract change. The service preserves at-least-once recovery and documents that whole-system boundary rather than hiding it.
 
 Implementation details and state transitions are in [`docs/design.md`](docs/design.md).
 

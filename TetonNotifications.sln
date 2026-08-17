@@ -10,6 +10,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TetonNotifications.Infrastr
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TetonNotifications.Api", "src\TetonNotifications.Api\TetonNotifications.Api.csproj", "{299634F2-0327-4A17-A67F-D462BEB624A6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TetonNotifications.CallbackIngress", "src\TetonNotifications.CallbackIngress\TetonNotifications.CallbackIngress.csproj", "{B7F98604-A4C7-4E35-9475-C420467E1907}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TetonNotifications.UnitTests", "tests\TetonNotifications.UnitTests\TetonNotifications.UnitTests.csproj", "{2EBB6648-16BF-413E-A645-3011E5E5F5AB}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TetonNotifications.IntegrationTests", "tests\TetonNotifications.IntegrationTests\TetonNotifications.IntegrationTests.csproj", "{7DE6072B-7FA0-4F55-9AE4-95E9234BD654}"
@@ -36,6 +38,10 @@ Global
 		{299634F2-0327-4A17-A67F-D462BEB624A6}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{299634F2-0327-4A17-A67F-D462BEB624A6}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{299634F2-0327-4A17-A67F-D462BEB624A6}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B7F98604-A4C7-4E35-9475-C420467E1907}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B7F98604-A4C7-4E35-9475-C420467E1907}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B7F98604-A4C7-4E35-9475-C420467E1907}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B7F98604-A4C7-4E35-9475-C420467E1907}.Release|Any CPU.Build.0 = Release|Any CPU
 		{2EBB6648-16BF-413E-A645-3011E5E5F5AB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{2EBB6648-16BF-413E-A645-3011E5E5F5AB}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{2EBB6648-16BF-413E-A645-3011E5E5F5AB}.Release|Any CPU.ActiveCfg = Release|Any CPU

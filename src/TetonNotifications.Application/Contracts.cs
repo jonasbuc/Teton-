@@ -42,7 +42,18 @@ public sealed record DeliveryDiagnostics(
     string? LastErrorCode,
     string? LastError,
     DateTimeOffset? AcceptedByGatewayAt,
-    DateTimeOffset? ConfirmedAt);
+    DateTimeOffset? ConfirmedAt,
+    IReadOnlyList<AttemptDiagnostics> Attempts);
+
+public sealed record AttemptDiagnostics(
+    int AttemptNumber,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? CompletedAt,
+    AttemptOutcome Outcome,
+    int? HttpStatus,
+    DateTimeOffset? RetryAfter,
+    long? DurationMs,
+    string? ErrorCategory);
 
 public enum CallbackResult
 {

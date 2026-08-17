@@ -48,7 +48,7 @@ public sealed class DispatcherOrderingTests(PostgresFixture fixture) : IAsyncLif
     }
 
     [Fact]
-    public async Task SameRecipientMultipleDevices_AllEarlierDevicesCrossBarrierBeforeNextEventStarts()
+    public async Task SlowDevice_DoesNotBlockLaterEventForFastDevice()
     {
         await RegisterAsync("user_1", "slow_token");
         await RegisterAsync("user_1", "fast_token");
@@ -71,9 +71,10 @@ public sealed class DispatcherOrderingTests(PostgresFixture fixture) : IAsyncLif
         {
             await WaitUntilAsync(() => gateway.Started.Count(x => x.EventId == "multi_a") == 2);
             await WaitUntilAsync(() => gateway.Successful.Any(
-                x => x.EventId == "multi_a" && x.DeviceToken == "fast_token"));
-            await Task.Delay(100);
-            Assert.DoesNotContain(gateway.Started, x => x.EventId == "multi_b");
+                x => x.EventId == "multi_b" && x.DeviceToken == "fast_token"));
+            Assert.DoesNotContain(
+                gateway.Started,
+                x => x.EventId == "multi_b" && x.DeviceToken == "slow_token");
 
             releaseSlowDevice.SetResult();
             await WaitUntilAsync(() => gateway.Successful.Count(x => x.EventId == "multi_b") == 2);
@@ -84,13 +85,51 @@ public sealed class DispatcherOrderingTests(PostgresFixture fixture) : IAsyncLif
             await dispatcher.StopAsync(CancellationToken.None);
         }
 
-        var lastEarlierAcceptance = gateway.Successful
-            .Where(x => x.EventId == "multi_a")
-            .Max(x => x.At);
-        var firstLaterStart = gateway.Started
-            .Where(x => x.EventId == "multi_b")
-            .Min(x => x.At);
-        Assert.True(firstLaterStart >= lastEarlierAcceptance);
+        AssertDeviceOrder(gateway.Successful, "fast_token", "multi_a", "multi_b");
+        AssertDeviceOrder(gateway.Successful, "slow_token", "multi_a", "multi_b");
+    }
+
+    [Fact]
+    public async Task MultipleDevices_EachPreserveTheirOwnEventOrder()
+    {
+        foreach (var token in new[] { "phone", "tablet", "web" })
+        {
+            await RegisterAsync("user_1", token);
+        }
+
+        await AcceptAsync("devices_a", "user_1", NotificationPriority.Normal);
+        await AcceptAsync("devices_b", "user_1", NotificationPriority.Normal);
+        var delays = new Dictionary<string, TimeSpan>
+        {
+            ["phone"] = TimeSpan.FromMilliseconds(20),
+            ["tablet"] = TimeSpan.FromMilliseconds(120),
+            ["web"] = TimeSpan.FromMilliseconds(60)
+        };
+        var gateway = new ControlledGateway(async (message, cancellationToken) =>
+        {
+            if (message.EventId == "devices_a")
+            {
+                await Task.Delay(delays[message.DeviceToken], cancellationToken);
+            }
+
+            return Accepted();
+        });
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => gateway.Successful.Count == 6);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+
+        foreach (var token in delays.Keys)
+        {
+            AssertDeviceOrder(gateway.Successful, token, "devices_a", "devices_b");
+        }
     }
 
     [Fact]
@@ -127,6 +166,45 @@ public sealed class DispatcherOrderingTests(PostgresFixture fixture) : IAsyncLif
         }
 
         Assert.Equal(["priority_normal", "priority_high"], gateway.Successful.Select(x => x.EventId));
+    }
+
+    [Fact]
+    public async Task SameDevice_TransientRetrySucceedsBeforeLaterEventStarts()
+    {
+        await RegisterAsync("user_1", "phone");
+        await AcceptAsync("retry_a", "user_1", NotificationPriority.Normal);
+        await AcceptAsync("retry_b", "user_1", NotificationPriority.Normal);
+        var firstAttempt = true;
+        var gateway = new ControlledGateway((message, _) =>
+        {
+            if (message.EventId == "retry_a" && firstAttempt)
+            {
+                firstAttempt = false;
+                return Task.FromResult(new GatewayResult(
+                    GatewayOutcome.TransientFailure,
+                    503,
+                    null,
+                    "scripted_503",
+                    "retry",
+                    TimeSpan.FromMilliseconds(1)));
+            }
+
+            return Task.FromResult(Accepted());
+        });
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => gateway.Successful.Count == 2);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(["retry_a", "retry_a", "retry_b"], gateway.Started.Select(x => x.EventId));
+        Assert.Equal(["retry_a", "retry_b"], gateway.Successful.Select(x => x.EventId));
     }
 
     [Fact]
@@ -221,6 +299,12 @@ public sealed class DispatcherOrderingTests(PostgresFixture fixture) : IAsyncLif
         null,
         null,
         TimeSpan.FromMilliseconds(1));
+
+    private static void AssertDeviceOrder(
+        IReadOnlyList<ObservedCall> calls,
+        string token,
+        params string[] expectedEvents) =>
+        Assert.Equal(expectedEvents, calls.Where(x => x.DeviceToken == token).Select(x => x.EventId));
 
     private sealed class ControlledGateway(
         Func<PushMessage, CancellationToken, Task<GatewayResult>> handler) : IPushGateway

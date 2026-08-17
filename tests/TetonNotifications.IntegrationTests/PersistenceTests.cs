@@ -437,6 +437,37 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ApplicationClock_DeterminesRetryEligibilityAcrossDatabaseClockSkew()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_clock_skew", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var applicationNow = DateTimeOffset.UtcNow.AddMinutes(5);
+        await using (var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None))
+        {
+            await context.Deliveries.ExecuteUpdateAsync(
+                update => update.SetProperty(x => x.NextAttemptAt, applicationNow),
+                CancellationToken.None);
+        }
+
+        var store = new DeliveryStore(
+            fixture.DbFactory,
+            new FixedTimeProvider(applicationNow.AddSeconds(1)),
+            fixture.Metrics);
+
+        var claimed = Assert.Single(await store.ClaimAsync(
+            ClaimMode.NormalOnly,
+            1,
+            "worker:clock-skew",
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None));
+        Assert.Equal("evt_clock_skew", claimed.EventId);
+    }
+
+    [Fact]
     public async Task Dispatcher_HonorsRateLimitBeforeEventuallyAccepting()
     {
         await fixture.Notifications.RegisterDeviceAsync(
@@ -665,6 +696,125 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
             (await context.DeliveryAttempts.SingleAsync(CancellationToken.None)).Outcome);
     }
 
+    [Fact]
+    public async Task CallbackBeforeAmbiguousRetry_DurablyPreventsSecondGatewayRequest()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_timeout_callback", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var gateway = new ScriptedGateway(
+            new GatewayResult(
+                GatewayOutcome.AmbiguousTimeout,
+                null,
+                null,
+                "gateway_timeout",
+                "scripted timeout",
+                TimeSpan.FromSeconds(1)),
+            Accepted());
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(async () =>
+            {
+                var diagnostic = await fixture.Notifications.GetEventAsync(
+                    "evt_timeout_callback", CancellationToken.None);
+                return diagnostic?.Devices.Single().LastErrorCode == "gateway_timeout";
+            }, TimeSpan.FromSeconds(5));
+            Assert.Equal(CallbackResult.Confirmed, await fixture.Notifications.ConfirmAsync(
+                new PushCallbackCommand("evt_timeout_callback", "token_1", DateTimeOffset.UtcNow),
+                CancellationToken.None));
+            await Task.Delay(1_200);
+            Assert.Equal(1, gateway.CallCount);
+            await WaitForDeliveryStatusAsync("evt_timeout_callback", DeliveryStatus.Confirmed);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task AmbiguousTimeout_WaitsThreeTimeoutWindowsBeforeRetrying()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_ambiguity_window", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        var gateway = new ScriptedGateway(
+            new GatewayResult(
+                GatewayOutcome.AmbiguousTimeout,
+                null,
+                null,
+                "gateway_timeout",
+                "scripted timeout",
+                TimeSpan.FromSeconds(1)),
+            Accepted());
+        using var dispatcher = CreateDispatcher(gateway);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => gateway.CallCount == 1, TimeSpan.FromSeconds(2));
+            await Task.Delay(2_500);
+            Assert.Equal(1, gateway.CallCount);
+            await WaitUntilAsync(() => gateway.CallCount == 2, TimeSpan.FromSeconds(2));
+            Assert.True(
+                gateway.CallTimes[1] - gateway.CallTimes[0] >= TimeSpan.FromMilliseconds(2_900),
+                "An ambiguous request was resent before three configured timeout windows elapsed.");
+            await WaitForDeliveryStatusAsync("evt_ambiguity_window", DeliveryStatus.Accepted);
+        }
+        finally
+        {
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task CallbackAfterWorkerLoss_PreventsExpiredLeaseFromBeingResent()
+    {
+        await fixture.Notifications.RegisterDeviceAsync(
+            new RegisterDeviceCommand("user_1", "token_1", DevicePlatform.Ios),
+            CancellationToken.None);
+        await fixture.Notifications.AcceptAsync(
+            Notification("evt_late_recovery_callback", "user_1", NotificationPriority.Normal),
+            CancellationToken.None);
+        DeliveryWorkItem? claimed = null;
+        await WaitUntilAsync(async () =>
+        {
+            claimed = (await fixture.Deliveries.ClaimAsync(
+                ClaimMode.NormalOnly,
+                1,
+                "worker:lost-after-send",
+                TimeSpan.FromSeconds(15),
+                CancellationToken.None)).SingleOrDefault();
+            return claimed is not null;
+        }, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(CallbackResult.Confirmed, await fixture.Notifications.ConfirmAsync(
+            new PushCallbackCommand("evt_late_recovery_callback", "token_1", DateTimeOffset.UtcNow),
+            CancellationToken.None));
+
+        Assert.Empty(await fixture.Deliveries.ClaimAsync(
+            ClaimMode.NormalOnly,
+            1,
+            "worker:restarted",
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None));
+        await using var context = await fixture.DbFactory.CreateDbContextAsync(CancellationToken.None);
+        Assert.Equal(
+            AttemptOutcome.ConfirmedByCallback,
+            (await context.DeliveryAttempts.SingleAsync(
+                x => x.AttemptId == claimed!.AttemptId,
+                CancellationToken.None)).Outcome);
+    }
+
     private static NotifyCommand Notification(
         string eventId,
         string userId,
@@ -768,6 +918,11 @@ public sealed class PersistenceTests(PostgresFixture fixture) : IAsyncLifetime
         var line = metrics.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Single(value => value.StartsWith(name + " ", StringComparison.Ordinal));
         return long.Parse(line[(name.Length + 1)..], CultureInfo.InvariantCulture);
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 
     private sealed class ScriptedGateway(params GatewayResult[] results) : IPushGateway

@@ -143,6 +143,7 @@ public sealed class NotificationService(
         await using var context = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         return await context.NotificationEvents
             .AsNoTracking()
+            .AsSplitQuery()
             .Where(x => x.EventId == eventId)
             .Select(x => new EventDiagnostics(
                 x.EventId,
@@ -164,7 +165,19 @@ public sealed class NotificationService(
                         d.LastErrorCode,
                         d.LastErrorMessage,
                         d.AcceptedByGatewayAt,
-                        d.ConfirmedAt))
+                        d.ConfirmedAt,
+                        d.Attempts
+                            .OrderBy(a => a.AttemptNumber)
+                            .Select(a => new AttemptDiagnostics(
+                                a.AttemptNumber,
+                                a.StartedAt,
+                                a.CompletedAt,
+                                a.Outcome,
+                                a.HttpStatus,
+                                a.RetryAfter,
+                                a.DurationMs,
+                                a.ErrorCategory))
+                            .ToList()))
                     .ToList()))
             .SingleOrDefaultAsync(cancellationToken);
     }

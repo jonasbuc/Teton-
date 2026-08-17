@@ -5,7 +5,7 @@ public sealed class GatewayOptions
     public const string SectionName = "Gateway";
     public string BaseUrl { get; set; } = "http://localhost:9000";
     public string CallbackBaseUrl { get; set; } = "http://localhost:9090";
-    public int RequestTimeoutMs { get; set; } = 5000;
+    public int RequestTimeoutMs { get; set; } = 8000;
 }
 
 public sealed class WorkerOptions

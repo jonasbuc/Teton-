@@ -331,8 +331,10 @@ public sealed class DeliveryDispatcher : BackgroundService
             Random.Shared.NextDouble());
         if (result.Outcome == GatewayOutcome.AmbiguousTimeout)
         {
-            // A late callback can settle the attempt during this window before a potentially duplicate retry.
-            var ambiguityWindow = TimeSpan.FromMilliseconds(_gatewayOptions.RequestTimeoutMs);
+            // Under load, an already-issued request can spend part of the local timeout queued
+            // outside this process before the gateway observes it. Three timeout windows give its
+            // acceptance callback time to settle durably before a potentially duplicate resend.
+            var ambiguityWindow = TimeSpan.FromMilliseconds(_gatewayOptions.RequestTimeoutMs * 3L);
             if (delay < ambiguityWindow)
             {
                 delay = ambiguityWindow;

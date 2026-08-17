@@ -27,15 +27,18 @@ public sealed class DeliveryStore(
         await using var context = await dbContextFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
         var connection = (NpgsqlConnection)context.Database.GetDbConnection();
+        var claimedAt = timeProvider.GetUtcNow();
         await using var command = connection.CreateCommand();
         command.Transaction = (NpgsqlTransaction)transaction.GetDbTransaction();
         command.CommandText = """
-            WITH recipient_heads AS MATERIALIZED (
-                SELECT recipient_user_id,
+            WITH stream_heads AS MATERIALIZED (
+                SELECT e.recipient_user_id,
+                       d.device_token,
                        min(recipient_sequence) AS recipient_sequence
-                FROM notification_events
-                WHERE status = 'pending'
-                GROUP BY recipient_user_id
+                FROM deliveries d
+                JOIN notification_events e ON e.event_id = d.event_id
+                WHERE d.status = 'pending'
+                GROUP BY e.recipient_user_id, d.device_token
             ),
             candidates AS (
                 SELECT d.delivery_id,
@@ -49,15 +52,18 @@ public sealed class DeliveryStore(
                        e.priority
                 FROM deliveries d
                 JOIN notification_events e ON e.event_id = d.event_id
-                JOIN recipient_heads head
+                JOIN stream_heads head
                   ON head.recipient_user_id = e.recipient_user_id
+                 AND head.device_token = d.device_token
                  AND head.recipient_sequence = e.recipient_sequence
                 WHERE d.status = 'pending'
-                  AND d.next_attempt_at <= now()
+                  -- Retry timestamps originate from the application TimeProvider. Comparing them
+                  -- with the same clock avoids delaying fresh work when the database host is behind.
+                  AND d.next_attempt_at <= @claim_now
                   AND (d.leased_until IS NULL OR d.leased_until <= now())
                   AND e.priority = @priority
-                  -- The transactionally maintained event status makes the lowest pending
-                  -- recipient sequence the only event eligible for either priority lane.
+                  -- One head per recipient/device stream preserves device-observed order
+                  -- without letting another device's slow delivery block this stream.
                 ORDER BY e.accepted_at, e.recipient_sequence, d.created_at
                 FOR UPDATE OF d SKIP LOCKED
                 LIMIT @count
@@ -66,9 +72,9 @@ public sealed class DeliveryStore(
             SET lease_owner = @lease_owner,
                 leased_until = now() + @lease_duration,
                 attempt_count = d.attempt_count + 1,
-                first_attempt_at = COALESCE(d.first_attempt_at, now()),
-                last_attempt_at = now(),
-                updated_at = now()
+                first_attempt_at = COALESCE(d.first_attempt_at, @claim_now),
+                last_attempt_at = @claim_now,
+                updated_at = @claim_now
             FROM candidates c
             WHERE d.delivery_id = c.delivery_id
             RETURNING d.delivery_id,
@@ -88,9 +94,9 @@ public sealed class DeliveryStore(
         command.Parameters.AddWithValue("count", count);
         command.Parameters.AddWithValue("lease_owner", leaseOwner);
         command.Parameters.AddWithValue("lease_duration", leaseDuration);
+        command.Parameters.AddWithValue("claim_now", claimedAt);
 
         var claimed = new List<DeliveryWorkItem>(count);
-        var claimedAt = timeProvider.GetUtcNow();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))

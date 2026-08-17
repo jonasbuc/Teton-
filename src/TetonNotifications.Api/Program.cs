@@ -126,7 +126,16 @@ app.MapGet("/events/{eventId}", async (
             device.LastErrorCode,
             device.LastError,
             device.AcceptedByGatewayAt,
-            device.ConfirmedAt)).ToArray()));
+            device.ConfirmedAt,
+            device.Attempts.Select(attempt => new AttemptResponse(
+                attempt.AttemptNumber,
+                attempt.StartedAt,
+                attempt.CompletedAt,
+                attempt.Outcome,
+                attempt.HttpStatus,
+                attempt.RetryAfter,
+                attempt.DurationMs,
+                attempt.ErrorCategory)).ToArray())).ToArray()));
 });
 
 app.MapPost("/callbacks/push", async (
@@ -135,15 +144,13 @@ app.MapPost("/callbacks/push", async (
     ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
-    var validation = ApiValidation.Validate(request);
+    var validation = PushCallbackContract.Validate(request);
     if (validation.Errors.Count > 0)
     {
         return Results.ValidationProblem(validation.Errors);
     }
 
-    var result = await service.ConfirmAsync(
-        new PushCallbackCommand(request.EventId, request.DeviceToken, validation.DeliveredAt!.Value),
-        cancellationToken);
+    var result = await service.ConfirmAsync(validation.Command!, cancellationToken);
     logger.LogInformation(
         "Push callback processed EventId {EventId} TokenRef {TokenRef} Result {Result}",
         request.EventId,
@@ -176,12 +183,6 @@ public sealed record NotifyRequest(
 
 public sealed record RegisterDeviceRequest(string UserId, string Token, string Platform);
 
-public sealed record PushCallbackRequest(
-    string EventId,
-    string DeviceToken,
-    string Status,
-    JsonElement DeliveredAt);
-
 public sealed record NotifyResponse(string EventId, string Status);
 public sealed record DeviceResponse(string Token, string Status);
 public sealed record ProblemDetailsResponse(string Title, string Detail, int Status);
@@ -207,7 +208,18 @@ public sealed record DeliveryResponse(
     string? LastErrorCode,
     string? LastError,
     DateTimeOffset? AcceptedByGatewayAt,
-    DateTimeOffset? ConfirmedAt);
+    DateTimeOffset? ConfirmedAt,
+    IReadOnlyList<AttemptResponse> Attempts);
+
+public sealed record AttemptResponse(
+    int AttemptNumber,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? CompletedAt,
+    AttemptOutcome Outcome,
+    int? HttpStatus,
+    DateTimeOffset? RetryAfter,
+    long? DurationMs,
+    string? ErrorCategory);
 
 internal static class ApiValidation
 {
@@ -259,53 +271,6 @@ internal static class ApiValidation
         }
 
         return new DeviceValidation(errors, platform);
-    }
-
-    public static CallbackValidation Validate(PushCallbackRequest request)
-    {
-        var errors = new Dictionary<string, string[]>();
-        ValidateRequired(request.EventId, 200, "event_id", errors);
-        ValidateRequired(request.DeviceToken, TokenMaxLength, "device_token", errors);
-        if (request.Status != "delivered")
-        {
-            errors["status"] = ["Status must be 'delivered'."];
-        }
-
-        var deliveredAt = ParseCallbackTimestamp(request.DeliveredAt);
-        if (deliveredAt is null)
-        {
-            errors["delivered_at"] = ["Delivered_at must be ISO-8601 text or Unix seconds."];
-        }
-
-        return new CallbackValidation(errors, deliveredAt);
-    }
-
-    private static DateTimeOffset? ParseCallbackTimestamp(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.String &&
-            TryParseAwareTimestamp(element.GetString(), out var timestamp))
-        {
-            return timestamp;
-        }
-
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetDouble(out var seconds) &&
-            double.IsFinite(seconds) && seconds >= 0)
-        {
-            try
-            {
-                return DateTimeOffset.FromUnixTimeMilliseconds(checked((long)Math.Round(seconds * 1000)));
-            }
-            catch (ArgumentOutOfRangeException)
-            {
-                return null;
-            }
-            catch (OverflowException)
-            {
-                return null;
-            }
-        }
-
-        return null;
     }
 
     private static bool TryParseAwareTimestamp(string? value, out DateTimeOffset timestamp)
@@ -370,7 +335,3 @@ internal sealed record NotifyValidation(
 internal sealed record DeviceValidation(
     Dictionary<string, string[]> Errors,
     DevicePlatform? Platform);
-
-internal sealed record CallbackValidation(
-    Dictionary<string, string[]> Errors,
-    DateTimeOffset? DeliveredAt);
